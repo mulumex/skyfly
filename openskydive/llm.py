@@ -26,7 +26,11 @@ class LLMConfig:
     api_key: Optional[str] = None
     temperature: float = 0.0
     max_tokens: int = 1024
-    timeout: float = 120.0
+    timeout: float = 180.0
+    # Merged into every chat-completions request body, e.g.
+    # {"reasoning_budget": 0} for llama.cpp reasoning models so their thinking
+    # stays in reasoning_content and never reaches the command parser.
+    extra_body: dict = field(default_factory=dict)
 
     @classmethod
     def from_env(cls) -> "LLMConfig":
@@ -97,6 +101,8 @@ class ChatClient:
             "max_tokens": self.config.max_tokens,
             "stream": True,
         }
+        if self.config.extra_body:
+            payload.update(self.config.extra_body)
         req = urllib.request.Request(
             self._url(),
             data=json.dumps(payload).encode("utf-8"),

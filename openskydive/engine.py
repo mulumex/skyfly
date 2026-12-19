@@ -51,6 +51,7 @@ class Engine:
         max_rounds: int = 25,
         settle_seconds: float = 0.4,
         transcript: Optional[Transcript] = None,
+        eyes=None,
     ) -> None:
         self.client = client
         self.buffer = buffer
@@ -62,6 +63,9 @@ class Engine:
         self.max_rounds = max_rounds
         self.settle_seconds = settle_seconds
         self.transcript = transcript
+        # Optional TextEyes: when set, the screen is described with local OCR
+        # and the model is prompted as text-only (no image parts).
+        self.eyes = eyes
 
     # -- helpers -----------------------------------------------------------
     def _say(self, text: str) -> None:
@@ -142,9 +146,25 @@ class Engine:
                     if last_fingerprint is not None else None
             last_fingerprint = newest.fingerprint
 
-            messages = planner_mod.build_messages(goal, frames, history, screen_note)
-            self._say(f"[round {round_no}] frames {frames[0].index}..{newest.index}"
-                      f"{' (' + screen_note.split('—')[0].strip() + ')' if screen_note else ''}")
+            if self.eyes is not None:
+                try:
+                    seen = self.eyes.look(newest)
+                except Exception as exc:
+                    outcome.status = "error"
+                    outcome.summary = f"local vision (OCR) failed: {exc}"
+                    self._say(outcome.summary)
+                    break
+                messages = planner_mod.build_text_messages(
+                    goal, seen.render(), history, screen_note)
+                self._say(
+                    f"[round {round_no}] frame #{newest.index}, OCR {len(seen.items)} text "
+                    f"items ({seen.elapsed_ms} ms)"
+                    f"{' (' + screen_note.split('—')[0].strip() + ')' if screen_note else ''}"
+                )
+            else:
+                messages = planner_mod.build_messages(goal, frames, history, screen_note)
+                self._say(f"[round {round_no}] frames {frames[0].index}..{newest.index}"
+                          f"{' (' + screen_note.split('—')[0].strip() + ')' if screen_note else ''}")
 
             terminal = None
             interrupted = False

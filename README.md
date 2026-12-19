@@ -35,11 +35,41 @@ click, type and annotate while you stay in control.
 
 ```bash
 python3 -m venv .venv && . .venv/bin/activate
-pip install -e '.[macos,test]'
+pip install -e '.[macos,text-eyes,test]'
 
+openskydive setup           # find your local model server, test it, save config
 openskydive doctor          # check permissions, model config, time a real capture
 openskydive demo            # fully offline demo: fake screen + fake model
 ```
+
+## Use a local model you already have
+
+`openskydive setup` probes the usual OpenAI-compatible local servers —
+**Atomic Chat** (`127.0.0.1:1337`), **Ollama** (`11434`), **LM Studio**
+(`1234`), **llama.cpp** (`8080`) — picks an installed model, tests three
+things, and writes `~/.config/openskydive/config.json` so plain
+`openskydive run "..."` uses it from then on:
+
+1. **Text** — does the model answer?
+2. **Vision** — does it accept images? If not (many small local models are
+   text-only), OpenSkydive switches on **local OCR eyes**: macOS's built-in
+   Vision framework reads every on-screen label with its position and gives
+   the model a compact `"label" at (x, y)` listing. Fully on-device, ~1 s per
+   changed frame, cached by frame.
+3. **Thinking** — if the model emits `reasoning_content` (llama.cpp reasoning
+   models), `extra_body: {"reasoning_budget": 0}` is saved so thinking stays
+   out of the command stream.
+
+Pass `--base-url`/`--model` to `setup` for anything else. Precedence is
+flags > environment (`OPENSKYDIVE_BASE_URL`, `OPENSKYDIVE_MODEL`,
+`OPENSKYDIVE_API_KEY`/`OPENAI_API_KEY`) > saved config > defaults. Force
+either mode per run with `--text-eyes` / `--no-text-eyes`.
+
+Text-eyes is honest about its limits: only readable text is visible to the
+model, so unlabelled icons can't be located; keyboard shortcuts, `open_app`,
+`open_url`, `scroll` and labelled targets work well. A vision model gives
+full-pixel grounding — point `base_url` at any hosted or local VLM when you
+have one.
 
 `doctor` should report `screen rec.: granted`. For live control macOS also
 needs **Accessibility** for your terminal app (System Settings → Privacy &
@@ -133,17 +163,19 @@ back to the model, never guessed.
 | `openskydive/commands.py` | Command grammar, streaming line splitter, strict argument validation |
 | `openskydive/safety.py` | Risk classifier, modes, gate with optional approver (fail-closed) |
 | `openskydive/executor.py` | Quartz CGEvent backend, `NullBackend` for tests, user-mouse-movement detection, stop flag |
-| `openskydive/llm.py` | Stdlib OpenAI-compatible SSE client yielding complete lines; `ScriptedClient` for offline runs |
-| `openskydive/planner.py` | System prompt and message builder (frames with relative ages, history, change feedback) |
-| `openskydive/engine.py` | Observe → plan → act loop with interruption and annotation handling |
-| `openskydive/overlay.py` | Tkinter transparent overlay + recording `NullOverlay`; CLI (`doctor`, `run`, `capture`, `demo`) |
+| `openskydive/llm.py` | Stdlib OpenAI-compatible SSE client yielding complete lines, `extra_body` merging; `ScriptedClient` for offline runs |
+| `openskydive/planner.py` | Vision prompt (frames with relative ages, history, change feedback) and text-only OCR prompt |
+| `openskydive/engine.py` | Observe → plan → act loop with interruption, annotation handling and optional OCR eyes |
+| `openskydive/eyes.py` | On-device macOS Vision OCR screen→text fallback for text-only models, cached per frame |
+| `openskydive/config.py` | Persisted `~/.config/openskydive/config.json` settings |
+| `openskydive/overlay.py` | Tkinter transparent overlay + recording `NullOverlay`; CLI (`setup`, `doctor`, `run`, `capture`, `demo`) |
 | `openskydive/voice.py` | Instant spoken commands, optional record/transcribe, `say` speech output |
 | `openskydive/transcript.py` | Markdown session transcripts |
 
 ## Testing
 
 ```bash
-pytest                       # 68 offline tests, no display/key/network needed
+pytest                       # 78 offline tests, no display/key/network needed
 openskydive demo             # scripted end-to-end run through the real engine
 ```
 
@@ -151,8 +183,9 @@ The offline suite covers: command parsing (valid, malformed, prose, fenced,
 bulleted), geometry mapping and clamping, change-gated buffering and wakeups,
 risk classification and every mode, the engine (coordinates, streaming,
 gating, dry-run, guide annotations, fail/max-step, user interruption), prompt
-construction, SSE stream chunking and auth/headers, instant commands, and the
-CLI demo.
+construction, SSE stream chunking and auth/headers, instant commands, the
+text-only OCR prompt path and eyes cache, config round-trip and precedence,
+and the CLI demo.
 
 An end-to-end check against the real machine is also possible without an API
 key: point `--base-url` at a local server that returns canned SSE chunks. In

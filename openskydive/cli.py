@@ -1,27 +1,33 @@
 """Command line interface.
 
 Usage:
+  openskydive setup                       detect a local model server, test it, save config
   openskydive doctor                      check permissions & tools, capture one frame
   openskydive capture --out shot.jpg      capture one frame to a file
   openskydive demo                        offline demo (fake screen + fake model)
-  openskydive run "open Safari and search for cats" --live
-  openskydive run "scroll down"           dry-run by default: plans, touches nothing
+  openskydive run "open Safari for cats"  uses saved config; dry-run unless --live/--mode
+  openskydive run "scroll down" --live    actually act on the screen
 
-Models: any OpenAI-compatible chat endpoint. Set OPENSKYDIVE_BASE_URL,
-OPENSKYDIVE_MODEL and OPENSKYDIVE_API_KEY (or OPENAI_API_KEY), e.g.
-  - OpenAI:        https://api.openai.com/v1            gpt-4o
-  - OpenRouter:    https://openrouter.ai/api/v1         <vendor/model>
-  - Ollama:        http://127.0.0.1:11434/v1            llama3.2-vision
-  - LM Studio:     http://127.0.0.1:1234/v1             <local model>
+Models: any OpenAI-compatible chat endpoint. `openskydive setup` probes
+Atomic Chat (127.0.0.1:1337), Ollama (11434), LM Studio (1234) and llama.cpp
+(8080), checks whether the model accepts images, falls back to local OCR
+"text eyes" when it does not, and saves everything to
+~/.config/openskydive/config.json. Flags and env vars override the file:
+OPENSKYDIVE_BASE_URL, OPENSKYDIVE_MODEL, OPENSKYDIVE_API_KEY / OPENAI_API_KEY.
 """
 
 from __future__ import annotations
 
 import argparse
+import base64
+import io
+import json
 import os
 import signal
 import sys
 import time
+import urllib.error
+import urllib.request
 
 from . import __version__
 from .capture import (
@@ -33,6 +39,7 @@ from .capture import (
     accessibility_permission,
     screen_capture_permission,
 )
+from .config import config_path, load_config, save_config
 from .engine import Engine
 from .executor import Executor, NullBackend, make_backend
 from .frames import DisplayGeometry, FrameBuffer
@@ -48,6 +55,13 @@ DEMO_SCRIPT = [
     'say "Watch: this next line is blocked by the safety gate in review mode."\n'
     'type "please delete all my files"\n'
     'done "demo complete (the dangerous line was blocked, as designed)"'
+]
+
+LOCAL_CANDIDATES = [
+    ("Atomic Chat", "http://127.0.0.1:1337/v1"),
+    ("Ollama", "http://127.0.0.1:11434/v1"),
+    ("LM Studio", "http://127.0.0.1:1234/v1"),
+    ("llama.cpp", "http://127.0.0.1:8080/v1"),
 ]
 
 
@@ -67,22 +81,269 @@ def _terminal_approver():
         except (EOFError, KeyboardInterrupt):
             return False
         return answer in ("y", "yes")
+    return approve
 
 
-def _load_config(args) -> LLMConfig:
-    cfg = LLMConfig.from_env()
-    if getattr(args, "base_url", None):
-        cfg.base_url = args.base_url.rstrip("/")
-    if getattr(args, "model", None):
-        cfg.model = args.model
-    if getattr(args, "api_key", None):
-        cfg.api_key = args.api_key
-    elif getattr(args, "api_key_env", None):
-        cfg.api_key = os.environ.get(args.api_key_env)
-    return cfg
+# ---------------------------------------------------------------------------
+# HTTP helpers (stdlib only)
+# ---------------------------------------------------------------------------
+
+def _http_json(url: str, payload=None, timeout: float = 3.0, headers=None):
+    data = None if payload is None else json.dumps(payload).encode("utf-8")
+    req = urllib.request.Request(
+        url, data=data, method="GET" if payload is None else "POST",
+        headers={"Content-Type": "application/json", **(headers or {})},
+    )
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        return resp.status, json.loads(resp.read().decode("utf-8", "replace"))
+
+
+def _probe_models(base_url: str, timeout: float = 1.5):
+    """Return list of model ids at an OpenAI-compatible endpoint, or []."""
+    try:
+        status, body = _http_json(base_url.rstrip("/") + "/models", timeout=timeout)
+        if status != 200:
+            return []
+        ids = []
+        for entry in body.get("data") or []:
+            if isinstance(entry, dict) and entry.get("id"):
+                ids.append(str(entry["id"]))
+        return ids
+    except Exception:
+        return []
+
+
+def _tiny_jpeg_data_url() -> str:
+    try:
+        from PIL import Image  # type: ignore
+
+        buf = io.BytesIO()
+        Image.new("RGB", (32, 32), (200, 40, 40)).save(buf, format="JPEG")
+        raw = buf.getvalue()
+    except Exception:
+        # 1x1 PNG fallback
+        raw = (
+            b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00\x00\x01\x00\x00\x00\x01"
+            b"\x08\x06\x00\x00\x00\x1f\x15\xc4\x89\x00\x00\x00\rIDATx\x9cc\x00\x01"
+            b"\x00\x00\x05\x00\x01\r\n-\xb4\x00\x00\x00\x00IEND\xaeB`\x82"
+        )
+        return "data:image/png;base64," + base64.b64encode(raw).decode()
+    return "data:image/jpeg;base64," + base64.b64encode(raw).decode()
+
+
+def _probe_model(base_url: str, model: str, timeout: float = 60.0) -> dict:
+    """Ask the model three things: does it answer text, accept images, think?
+
+    Returns {"reachable": bool, "vision": bool, "reasoning": bool, "error": str}.
+    """
+    url = base_url.rstrip("/") + "/chat/completions"
+    result = {"reachable": False, "vision": False, "reasoning": False, "error": ""}
+    text_payload = {
+        "model": model,
+        "messages": [{"role": "user", "content": "Say OK."}],
+        "max_tokens": 32,
+        "temperature": 0,
+        "stream": False,
+    }
+    try:
+        status, body = _http_json(url, text_payload, timeout=timeout)
+        if status == 200 and body.get("choices"):
+            result["reachable"] = True
+            msg = body["choices"][0].get("message") or {}
+            if msg.get("reasoning_content") or msg.get("reasoning"):
+                result["reasoning"] = True
+        else:
+            result["error"] = f"unexpected response: {str(body)[:200]}"
+    except urllib.error.HTTPError as exc:
+        try:
+            detail = exc.read().decode("utf-8", "replace")[:200]
+        except Exception:
+            detail = ""
+        result["error"] = f"HTTP {exc.code}: {detail}"
+    except Exception as exc:
+        result["error"] = str(exc)
+    if not result["reachable"]:
+        return result
+
+    vision_payload = {
+        "model": model,
+        "messages": [{
+            "role": "user",
+            "content": [
+                {"type": "text", "text": "What colour is this image? One word."},
+                {"type": "image_url", "image_url": {"url": _tiny_jpeg_data_url()}},
+            ],
+        }],
+        "max_tokens": 16,
+        "temperature": 0,
+        "stream": False,
+    }
+    try:
+        status, _ = _http_json(url, vision_payload, timeout=timeout)
+        result["vision"] = status == 200
+    except urllib.error.HTTPError as exc:
+        try:
+            detail = exc.read().decode("utf-8", "replace").lower()
+        except Exception:
+            detail = ""
+        if "image" in detail or "mmproj" in detail or "vision" in detail or "multimodal" in detail:
+            result["vision"] = False
+            result["error"] = ""
+        else:
+            result["vision"] = False
+            result["error"] = f"vision probe HTTP {exc.code}: {detail[:160]}"
+    except Exception as exc:
+        result["vision"] = False
+        result["error"] = f"vision probe failed: {exc}"
+    return result
+
+
+# ---------------------------------------------------------------------------
+# Effective settings: defaults < config file < env < flags
+# ---------------------------------------------------------------------------
+
+def _settings(args) -> dict:
+    file_cfg = load_config()
+    env = os.environ
+    base_url = (
+        getattr(args, "base_url", None)
+        or env.get("OPENSKYDIVE_BASE_URL")
+        or file_cfg.get("base_url")
+        or "https://api.openai.com/v1"
+    ).rstrip("/")
+    model = (
+        getattr(args, "model", None)
+        or env.get("OPENSKYDIVE_MODEL")
+        or file_cfg.get("model")
+        or "gpt-4o"
+    )
+    api_key = (
+        getattr(args, "api_key", None)
+        or env.get("OPENSKYDIVE_API_KEY")
+        or env.get("OPENAI_API_KEY")
+        or env.get("OPENROUTER_API_KEY")
+        or file_cfg.get("api_key")
+    )
+    if not api_key and any(h in base_url for h in ("localhost", "127.0.0.1")):
+        api_key = "local"
+    text_eyes = getattr(args, "text_eyes", None)
+    if text_eyes is None:
+        text_eyes = bool(file_cfg.get("text_eyes", False))
+    extra_body = dict(file_cfg.get("extra_body") or {})
+    return {
+        "base_url": base_url,
+        "model": model,
+        "api_key": api_key,
+        "text_eyes": text_eyes,
+        "max_tokens": getattr(args, "max_tokens", None) or file_cfg.get("max_tokens") or 1024,
+        "extra_body": extra_body,
+        "mode": getattr(args, "mode", None) or file_cfg.get("mode"),
+        "mouse_speed": getattr(args, "mouse_speed", None) or file_cfg.get("mouse_speed") or 1.0,
+        "interval": getattr(args, "interval", None) or file_cfg.get("interval") or DEFAULT_INTERVAL,
+        "max_steps": getattr(args, "max_steps", None) or file_cfg.get("max_steps") or 25,
+        "max_width": getattr(args, "max_width", None) or file_cfg.get("max_width") or DEFAULT_MAX_WIDTH,
+        "speak": bool(getattr(args, "speak", False) or file_cfg.get("speak", False)),
+    }
+
+
+def _llm_config(settings: dict) -> LLMConfig:
+    return LLMConfig(
+        base_url=settings["base_url"],
+        model=settings["model"],
+        api_key=settings["api_key"],
+        max_tokens=int(settings["max_tokens"]),
+        extra_body=dict(settings["extra_body"]),
+    )
+
+
+# ---------------------------------------------------------------------------
+# Commands
+# ---------------------------------------------------------------------------
+
+def cmd_setup(args) -> int:
+    from .eyes import vision_available
+
+    print(f"OpenSkydive {__version__} — setup")
+    candidates = list(LOCAL_CANDIDATES)
+    if args.base_url:
+        candidates.insert(0, ("custom --base-url", args.base_url.rstrip("/")))
+
+    found = []
+    for name, url in candidates:
+        ids = _probe_models(url)
+        if ids:
+            found.append((name, url, ids))
+            print(f"  found {name} at {url}: {len(ids)} model(s)")
+            for mid in ids[:6]:
+                print(f"      - {mid}")
+
+    if not found:
+        print(
+            "\nNo local OpenAI-compatible server answered on the usual ports "
+            "(Atomic Chat 1337, Ollama 11434, LM Studio 1234, llama.cpp 8080).\n"
+            "Start one of those apps/servers, or pass --base-url and --model."
+        )
+        return 1
+
+    # Choose: --model match wins, else first server / first model.
+    chosen = None
+    for name, url, ids in found:
+        if args.model:
+            if args.model in ids:
+                chosen = (name, url, args.model)
+                break
+        else:
+            chosen = (name, url, ids[0])
+            break
+    if chosen is None:
+        print(f"\nModel {args.model!r} was not found on any detected server.")
+        return 1
+    name, base_url, model = chosen
+    print(f"\nTesting {model} @ {base_url} ({name}) …")
+    probe = _probe_model(base_url, model)
+    if not probe["reachable"]:
+        print(f"  model did not answer a text request: {probe['error']}")
+        return 1
+    print("  text:    OK")
+    if probe["vision"]:
+        print("  vision:  OK — the model accepts images")
+        text_eyes = False
+    else:
+        print("  vision:  not supported — this model is text-only")
+        if vision_available():
+            print("  eyes:    local OCR fallback available (macOS Vision framework) — using it")
+            text_eyes = True
+        else:
+            print("  eyes:    local OCR unavailable (pip install pyobjc-framework-Vision);"
+                  " images will be sent and the model may reject them")
+            text_eyes = False
+    extra_body = {}
+    if probe["reasoning"]:
+        print("  thinking: model emits reasoning_content — keeping it out of commands "
+              "with extra_body reasoning_budget=0")
+        extra_body = {"reasoning_budget": 0}
+
+    values = {
+        "base_url": base_url,
+        "model": model,
+        "text_eyes": text_eyes,
+        "extra_body": extra_body,
+    }
+    path = save_config(values)
+    print(f"\nSaved config to {path}:")
+    print(json.dumps(values, indent=2))
+    print(
+        "\nNext: grant Accessibility to your terminal (System Settings > Privacy & "
+        "Security > Accessibility), then:\n"
+        "  openskydive doctor\n"
+        "  openskydive run \"open TextEdit and type hello\"          # dry-run (default)\n"
+        "  openskydive run \"open TextEdit and type hello\" --live"
+    )
+    return 0
 
 
 def cmd_doctor(args) -> int:
+    s = _settings(args)
     print(f"OpenSkydive {__version__} — doctor")
     print(f"  python:      {sys.version.split()[0]} ({sys.executable})")
     print(f"  platform:    {sys.platform}")
@@ -90,14 +351,18 @@ def cmd_doctor(args) -> int:
     print(f"  screen rec.: {'granted' if perm else ('DENIED — grant in System Settings > Privacy & Security > Screen Recording' if perm is False else 'unknown (install pyobjc-framework-Quartz to check)')}")
     acc = accessibility_permission()
     print(f"  accessib.:   {'granted' if acc else ('DENIED — grant in System Settings > Privacy & Security > Accessibility' if acc is False else 'unknown (install pyobjc-framework-Quartz to check)')}")
-    cfg = _load_config(args)
-    key = cfg.resolve_key()
-    masked = (key[:4] + "…" + key[-2:]) if key and len(key) > 6 else ("(none)" if not key else "***")
-    print(f"  model:       {cfg.model} @ {cfg.base_url}  key={masked}")
+    key = s["api_key"]
+    masked = (key[:4] + "…" + key[-2:]) if key and len(key) > 6 and key != "local" else key
+    print(f"  model:       {s['model']} @ {s['base_url']}  key={masked}")
+    print(f"  config:      {config_path()}" + ("" if os.path.exists(config_path()) else " (not created — run `openskydive setup`)"))
+    if s["text_eyes"]:
+        from .eyes import vision_available
+        print(f"  eyes:        local OCR (text-eyes) {'available' if vision_available() else 'UNAVAILABLE — pip install pyobjc-framework-Vision'}")
+    if s["extra_body"]:
+        print(f"  extra body:  {json.dumps(s['extra_body'])}")
     backend = make_backend()
-    print(f"  backend:     {type(backend).__name__}" + (" (real input!)" if type(backend).__name__ == "QuartzBackend" else " (recording only — pyobjc missing)"))
-    # One real capture attempt.
-    src = MacScreenCapture(max_width=args.max_width)
+    print(f"  backend:     {type(backend).__name__}" + (" (real input)" if type(backend).__name__ == "QuartzBackend" else " (recording only — pyobjc missing)"))
+    src = MacScreenCapture(max_width=int(s["max_width"]))
     try:
         t0 = time.time()
         frame = src.capture()
@@ -110,12 +375,22 @@ def cmd_doctor(args) -> int:
     except Exception as exc:
         print(f"  capture:     FAILED — {exc}")
         return 1
-    print("  ready. Try: openskydive run \"what is on my screen?\"  (dry-run by default)")
+    if not args.no_ping:
+        t0 = time.time()
+        probe = _probe_model(s["base_url"], s["model"])
+        dt = time.time() - t0
+        if probe["reachable"]:
+            print(f"  model ping:  OK in {dt:.1f}s  (vision={'yes' if probe['vision'] else 'no'}"
+                  f"{', reasoning=yes' if probe['reasoning'] else ''})")
+        else:
+            print(f"  model ping:  FAILED — {probe['error']}")
+            return 1
     return 0
 
 
 def cmd_capture(args) -> int:
-    src = MacScreenCapture(max_width=args.max_width)
+    s = _settings(args)
+    src = MacScreenCapture(max_width=int(s["max_width"]))
     try:
         frame = src.capture()
     except Exception as exc:
@@ -134,7 +409,7 @@ def cmd_demo(args) -> int:
     source = SyntheticCapture()
     thread = CaptureThread(source, buffer, interval=0.05)
     thread.start()
-    time.sleep(0.2)  # let a few frames arrive
+    time.sleep(0.2)
     backend = NullBackend()
     executor = Executor(backend, geometry=DisplayGeometry(1280, 800, 1280.0, 800.0))
     client = ScriptedClient(script=list(DEMO_SCRIPT))
@@ -142,7 +417,7 @@ def cmd_demo(args) -> int:
     engine = Engine(
         client, buffer, executor,
         mode=Mode(args.mode) if args.mode else Mode.REVIEW,
-        approver=None,  # sensitive actions are denied without an approver
+        approver=None,
         overlay=NullOverlay(),
         on_event=_print,
         max_rounds=args.max_steps,
@@ -163,36 +438,54 @@ def cmd_demo(args) -> int:
 
 
 def cmd_run(args) -> int:
+    s = _settings(args)
     goal_parts = list(args.goal)
+    instant = None
     if args.voice:
-        from .voice import VoiceError, instant_command, listen_once
+        from .voice import VoiceError, listen_once
         try:
             result = listen_once(args.voice_seconds)
         except VoiceError as exc:
             print(f"voice: {exc}", file=sys.stderr)
             return 2
         print(f"heard: {result.text!r}")
-        if result.command is not None and result.handled_instantly:
-            # Fast path needs a backend/executor; fall through with instant run.
-            goal_parts = [result.text]
-            args._instant = result.command  # type: ignore[attr-defined]
-        else:
-            goal_parts = [result.text]
+        instant = result.command if result.handled_instantly else None
+        goal_parts = [result.text]
     goal = " ".join(goal_parts).strip()
     if not goal:
-        print("usage: openskydive run \"your goal\"", file=sys.stderr)
+        print('usage: openskydive run "your goal"', file=sys.stderr)
         return 2
 
-    mode = Mode(args.mode) if args.mode else (Mode.AUTO if args.live else Mode.DRY_RUN)
-    cfg = _load_config(args)
+    # Precedence: explicit --mode > --live (auto) > saved mode > dry-run.
+    if args.mode:
+        mode_name = args.mode
+    elif args.live:
+        mode_name = "auto"
+    else:
+        mode_name = s["mode"] or "dry-run"
+    mode = Mode(mode_name)
+    text_eyes = s["text_eyes"]
+    eyes = None
+    if text_eyes:
+        from .eyes import TextEyes, vision_available
+        if vision_available():
+            eyes = TextEyes()
+        else:
+            print("warning: text_eyes is enabled in config but macOS Vision OCR is "
+                  "unavailable (pip install pyobjc-framework-Vision); falling back to images",
+                  file=sys.stderr)
+            text_eyes = False
+
+    cfg = _llm_config(s)
     if not cfg.resolve_key() and "localhost" not in cfg.base_url and "127.0.0.1" not in cfg.base_url:
         print("warning: no API key found (set OPENAI_API_KEY or OPENSKYDIVE_API_KEY); "
-              "the model call will likely fail. Local servers (Ollama/LM Studio) need no key.",
+              "the model call will likely fail. Local servers (Ollama/LM Studio/Atomic Chat) "
+              "need no key. Run `openskydive setup` to configure one.",
               file=sys.stderr)
 
-    source = MacScreenCapture(max_width=args.max_width)
+    source = MacScreenCapture(max_width=int(s["max_width"]))
     buffer = FrameBuffer()
-    thread = CaptureThread(source, buffer, interval=args.interval,
+    thread = CaptureThread(source, buffer, interval=float(s["interval"]),
                            on_error=lambda e: _print(f"capture error: {e}"))
     backend = make_backend()
     if isinstance(backend, NullBackend):
@@ -203,9 +496,8 @@ def cmd_run(args) -> int:
               "ignore posted mouse/keyboard events. Grant it in System Settings > Privacy "
               "& Security > Accessibility (add your terminal app), then retry. "
               "Run `openskydive doctor` to check.", file=sys.stderr)
-    executor = Executor(backend, mouse_speed=args.mouse_speed)
+    executor = Executor(backend, mouse_speed=float(s["mouse_speed"]))
 
-    # Fail fast with a clear message if we cannot see the screen.
     try:
         probe = source.capture()
         executor.geometry = source.geometry or DisplayGeometry(
@@ -222,7 +514,7 @@ def cmd_run(args) -> int:
         client, buffer, executor, mode=mode,
         approver=_terminal_approver() if mode is Mode.REVIEW else None,
         overlay=overlay, on_event=_print,
-        max_rounds=args.max_steps, transcript=transcript,
+        max_rounds=int(s["max_steps"]), transcript=transcript, eyes=eyes,
     )
 
     def _sigint(_signum, _frame):
@@ -231,15 +523,17 @@ def cmd_run(args) -> int:
 
     old_handler = signal.signal(signal.SIGINT, _sigint)
     thread.start()
+    outcome_status = "error"
     try:
-        instant = getattr(args, "_instant", None)
         if instant is not None:
             engine.run_instant(instant)
             outcome_status = "done"
         else:
+            _print(f"model: {cfg.model} @ {cfg.base_url} | eyes: "
+                   f"{'local OCR (text-only)' if eyes is not None else 'images'} | mode: {mode.value}")
             outcome = engine.run_goal(goal)
             outcome_status = outcome.status
-            if args.speak and outcome.summary:
+            if s["speak"] and outcome.summary:
                 from .voice import speak
                 speak(outcome.summary)
             print(f"\routcome: {outcome.status} — {outcome.summary}")
@@ -256,7 +550,21 @@ def cmd_run(args) -> int:
     if args.transcript_dir:
         path = transcript.save(args.transcript_dir)
         print(f"transcript: {path}")
-    return 0 if outcome_status in ("done",) else 1
+    return 0 if outcome_status == "done" else 1
+
+
+# ---------------------------------------------------------------------------
+# Parser
+# ---------------------------------------------------------------------------
+
+def _add_model_flags(p, with_key=True):
+    p.add_argument("--base-url", help="OpenAI-compatible base URL (overrides config)")
+    p.add_argument("--model", help="model name (overrides config)")
+    if with_key:
+        p.add_argument("--api-key", help="API key (overrides env/config)")
+    p.add_argument("--max-width", type=int, default=None,
+                   help=f"downscale captured frames to this width (default {DEFAULT_MAX_WIDTH})")
+    p.add_argument("--max-tokens", type=int, default=None, help="planner reply token budget")
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -267,14 +575,19 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
     sub = p.add_subparsers(dest="command")
 
-    d = sub.add_parser("doctor", help="check permissions, tools and capture one frame")
-    d.add_argument("--base-url"); d.add_argument("--model"); d.add_argument("--api-key")
-    d.add_argument("--max-width", type=int, default=DEFAULT_MAX_WIDTH)
+    st = sub.add_parser("setup", help="detect a local model server, test it and save config")
+    st.add_argument("--base-url", help="use this endpoint instead of probing the usual local ports")
+    st.add_argument("--model", help="prefer this model id")
+    st.set_defaults(func=cmd_setup)
+
+    d = sub.add_parser("doctor", help="check permissions, tools, config and model")
+    _add_model_flags(d)
+    d.add_argument("--no-ping", action="store_true", help="skip the model ping")
     d.set_defaults(func=cmd_doctor)
 
     c = sub.add_parser("capture", help="capture one frame to a file")
     c.add_argument("--out", default="openskydive-shot.jpg")
-    c.add_argument("--max-width", type=int, default=DEFAULT_MAX_WIDTH)
+    c.add_argument("--max-width", type=int, default=None)
     c.set_defaults(func=cmd_capture)
 
     dm = sub.add_parser("demo", help="offline demo with a fake screen and fake model")
@@ -284,22 +597,22 @@ def build_parser() -> argparse.ArgumentParser:
     dm.set_defaults(func=cmd_demo)
 
     r = sub.add_parser("run", help="run a goal on your real screen")
-    r.add_argument("goal", nargs="*", help="what to do, e.g. \"open Safari and search for cats\"")
+    r.add_argument("goal", nargs="*", help='what to do, e.g. "open Safari and search for cats"')
     r.add_argument("--live", action="store_true",
                    help="actually perform actions (default is dry-run: plan only)")
     r.add_argument("--mode", choices=[m.value for m in Mode], default=None,
-                   help="dry-run | review | auto | guide (overridden by --live/auto)")
-    r.add_argument("--base-url", help="OpenAI-compatible base URL (default: env or OpenAI)")
-    r.add_argument("--model", help="model name (default: env or gpt-4o)")
-    r.add_argument("--api-key", help="API key (default: env OPENAI_API_KEY)")
-    r.add_argument("--api-key-env", help="name of env var holding the API key")
-    r.add_argument("--max-steps", type=int, default=25)
-    r.add_argument("--interval", type=float, default=DEFAULT_INTERVAL,
-                   help="seconds between screen captures (default 0.5)")
-    r.add_argument("--max-width", type=int, default=DEFAULT_MAX_WIDTH)
-    r.add_argument("--mouse-speed", type=float, default=1.0)
+                   help="dry-run | review | auto | guide")
+    _add_model_flags(r)
+    r.add_argument("--max-steps", type=int, default=None)
+    r.add_argument("--interval", type=float, default=None,
+                   help=f"seconds between screen captures (default {DEFAULT_INTERVAL})")
+    r.add_argument("--mouse-speed", type=float, default=None)
     r.add_argument("--no-overlay", action="store_true", help="disable on-screen annotations")
     r.add_argument("--speak", action="store_true", help="speak the final summary aloud")
+    r.add_argument("--text-eyes", dest="text_eyes", action="store_true", default=None,
+                   help="describe the screen with local OCR for text-only models")
+    r.add_argument("--no-text-eyes", dest="text_eyes", action="store_false",
+                   help="send screen images even if config enables text eyes")
     r.add_argument("--voice", action="store_true", help="take the goal by voice (needs ffmpeg + local Whisper)")
     r.add_argument("--voice-seconds", type=float, default=5.0)
     r.add_argument("--transcript-dir",

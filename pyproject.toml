@@ -23,7 +23,8 @@ classifiers = [
 
 [project.optional-dependencies]
 macos = ["pyobjc-framework-Quartz>=9.0; sys_platform == 'darwin'"]
-test = ["pytest>=7"]
+text-eyes = ["pyobjc-framework-Vision>=9.0; sys_platform == 'darwin'"]
+test = ["pytest>=7", "pillow>=9"]
 
 [project.scripts]
 openskydive = "openskydive.cli:main"
