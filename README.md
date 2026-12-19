@@ -118,6 +118,35 @@ openskydive doctor                   # diagnostics
 openskydive run "scroll down" --voice --live   # needs ffmpeg + local Whisper
 ```
 
+### Local server + web UI
+
+```bash
+openskydive serve                    # http://127.0.0.1:8765 (loopback only)
+openskydive serve --port 9000 --mode guide
+```
+
+`serve` keeps a continuous capture feed running and reuses your saved config
+(same local model, same OCR eyes). Open the URL for a small web UI: type a
+goal, pick a mode, watch streamed events, see the live screen preview, stop
+any time. Or drive it over HTTP:
+
+```bash
+curl -s localhost:8765/health
+curl -s -X POST localhost:8765/jobs -H 'Content-Type: application/json' \
+     -d '{"goal":"scroll down the page","mode":"dry-run"}'
+curl -s localhost:8765/jobs/<id>          # events + status
+curl -s -X POST localhost:8765/run -H 'Content-Type: application/json' \
+     -d '{"goal":"scroll down","mode":"dry-run"}'   # synchronous
+curl -s -X POST localhost:8765/stop       # or /jobs/<id>/stop
+```
+
+Routes: `GET /`, `/health`, `/frame` (current JPEG), `/jobs`, `/jobs/<id>`;
+`POST /jobs`, `/run`, `/jobs/<id>/stop`, `/stop`. One job runs at a time
+(second submit → `409`). Review mode over HTTP has no interactive approver, so
+sensitive steps are denied (fail closed); use `auto` for live or `dry-run` to
+plan. The server refuses non-loopback bind addresses because it has no
+authentication.
+
 Every session writes a text transcript to `~/.openskydive/transcripts/`
 (override with `--transcript-dir`). Screen frames and audio are never saved.
 
@@ -168,14 +197,15 @@ back to the model, never guessed.
 | `openskydive/engine.py` | Observe → plan → act loop with interruption, annotation handling and optional OCR eyes |
 | `openskydive/eyes.py` | On-device macOS Vision OCR screen→text fallback for text-only models, cached per frame |
 | `openskydive/config.py` | Persisted `~/.config/openskydive/config.json` settings |
-| `openskydive/overlay.py` | Tkinter transparent overlay + recording `NullOverlay`; CLI (`setup`, `doctor`, `run`, `capture`, `demo`) |
+| `openskydive/server.py` | Loopback HTTP server, job runner, and single-page web UI (`serve`) |
+| `openskydive/overlay.py` | Tkinter transparent overlay + recording `NullOverlay`; CLI (`setup`, `doctor`, `run`, `serve`, `capture`, `demo`) |
 | `openskydive/voice.py` | Instant spoken commands, optional record/transcribe, `say` speech output |
 | `openskydive/transcript.py` | Markdown session transcripts |
 
 ## Testing
 
 ```bash
-pytest                       # 78 offline tests, no display/key/network needed
+pytest                       # 85 offline tests, no display/key/network needed
 openskydive demo             # scripted end-to-end run through the real engine
 ```
 

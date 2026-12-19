@@ -553,6 +553,80 @@ def cmd_run(args) -> int:
     return 0 if outcome_status == "done" else 1
 
 
+def cmd_serve(args) -> int:
+    from .server import AgentServer, make_http_server
+
+    s = _settings(args)
+    if args.port is not None:
+        port = args.port
+    elif os.environ.get("OPENSKYDIVE_PORT"):
+        port = int(os.environ["OPENSKYDIVE_PORT"])
+    else:
+        port = 8765
+    host = args.host or "127.0.0.1"
+    if host not in ("127.0.0.1", "localhost", "::1"):
+        print("refusing to bind a non-loopback address: this server controls your "
+              "screen and has no authentication. Use an SSH tunnel or Tailscale instead.",
+              file=sys.stderr)
+        return 2
+
+    eyes = None
+    if s["text_eyes"]:
+        from .eyes import TextEyes, vision_available
+        if vision_available():
+            eyes = TextEyes()
+        else:
+            print("warning: text_eyes enabled but macOS Vision OCR is unavailable; "
+                  "sending images", file=sys.stderr)
+    if not args.no_accessibility_check and accessibility_permission() is False:
+        print("note: Accessibility permission is DENIED — live modes (auto) will have "
+              "their events silently ignored until you grant it in System Settings > "
+              "Privacy & Security > Accessibility.", file=sys.stderr)
+
+    cfg = _llm_config(s)
+    source = MacScreenCapture(max_width=int(s["max_width"]))
+    agent = AgentServer(
+        settings=s,
+        source=source,
+        client_factory=lambda: ChatClient(cfg),
+        backend_factory=make_backend,
+        eyes=eyes,
+        capture_interval=float(s["interval"]),
+    )
+    agent.start()
+    health = agent.health()
+    if not health["capture_ok"]:
+        print(f"warning: screen capture failed: {health['capture_error']}", file=sys.stderr)
+
+    try:
+        httpd = make_http_server(agent, host, port)
+    except OSError as exc:
+        print(f"could not bind {host}:{port}: {exc}", file=sys.stderr)
+        agent.stop()
+        return 1
+
+    print(f"OpenSkydive {__version__} server listening on http://{host}:{port}", flush=True)
+    print(f"  model: {cfg.model} @ {cfg.base_url}", flush=True)
+    print(f"  eyes:  {'local OCR (text-only)' if eyes is not None else 'images'}", flush=True)
+    print(f"  default mode: {s['mode'] or 'dry-run'}", flush=True)
+    print("  endpoints: GET /health /frame /jobs, POST /jobs /run /stop", flush=True)
+    print("Press Ctrl-C to stop.", flush=True)
+
+    def _sigint(_signum, _frame):
+        raise KeyboardInterrupt
+
+    old = signal.signal(signal.SIGINT, _sigint)
+    try:
+        httpd.serve_forever(poll_interval=0.3)
+    except KeyboardInterrupt:
+        print("\nshutting down…", flush=True)
+    finally:
+        signal.signal(signal.SIGINT, old)
+        agent.stop()
+        httpd.server_close()
+    return 0
+
+
 # ---------------------------------------------------------------------------
 # Parser
 # ---------------------------------------------------------------------------
@@ -595,6 +669,15 @@ def build_parser() -> argparse.ArgumentParser:
     dm.add_argument("--max-steps", type=int, default=10)
     dm.add_argument("--transcript-dir", default=None)
     dm.set_defaults(func=cmd_demo)
+
+    sv = sub.add_parser("serve", help="run the local HTTP server + web UI (loopback only)")
+    sv.add_argument("--host", default="127.0.0.1", help="bind address (loopback only)")
+    sv.add_argument("--port", type=int, default=None, help="port (default 8765 or $OPENSKYDIVE_PORT)")
+    sv.add_argument("--mode", choices=[m.value for m in Mode], default=None,
+                    help="default mode for jobs that do not specify one")
+    _add_model_flags(sv)
+    sv.add_argument("--no-accessibility-check", action="store_true", help=argparse.SUPPRESS)
+    sv.set_defaults(func=cmd_serve)
 
     r = sub.add_parser("run", help="run a goal on your real screen")
     r.add_argument("goal", nargs="*", help='what to do, e.g. "open Safari and search for cats"')
