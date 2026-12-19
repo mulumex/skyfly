@@ -1,250 +1,239 @@
-# OpenSkydive
+<div align="center">
 
-**An open-source, model-agnostic real-time computer-use agent in the spirit of
-OpenAI's Skydive.** Tell it what you want by typing; watch it see your screen,
-click, type and annotate while you stay in control.
+<img src="docs/pill.png" alt="Skyfly pill" width="560">
 
-> Independent project. Not affiliated with or endorsed by OpenAI. It follows
-> the *publicly described design* of Skydive (live screen feed, streaming
-> actions, user-first interruption, on-screen drawings) and shares no code
-> with it. See [RESEARCH.md](RESEARCH.md) for the survey of prior art.
+# Skyfly
 
-## Highlights
+**An open-source, real-time computer-use agent for macOS.**
+Talk to a tiny floating pill. It sees your screen, does the task, and tells you what happened.
 
-- **Continuous screen feed** — a background thread captures the display and
-  keeps only changed frames, each timestamped; the model always reasons about
-  the newest screen.
-- **Acts while the model is still writing** — the planner replies with one
-  command per line, and every line is parsed, safety-checked and executed the
-  moment it completes.
-- **You always win** — move the mouse and the current batch is abandoned and
-  re-observed; `Ctrl-C` stops at the next safe point.
-- **Draws on your screen** — `point`, `box`, `arrow` and `say` render on a
-  transparent overlay (guide mode explains without ever clicking).
-- **Deterministic safety gate** — a plain classifier runs in front of every
-  action; modes: `dry-run` (default), `review` (approve sensitive steps),
-  `auto`, `guide`. Sensitive typing (send/delete/pay/password/…) and
-  `cmd+q`-style chords wait for you.
-- **Any model** — one stdlib OpenAI-compatible streaming client: OpenAI,
-  OpenRouter, Ollama, LM Studio, vLLM, llama.cpp-server…
-- **Instant commands** — "scroll down", "copy", "new tab", "open Safari" run
-  with no model call.
-- **Tiny footprint** — Python 3.9+, no framework, no Electron, no vendor SDK.
+[![CI](https://github.com/mulumex/skyfly/actions/workflows/ci.yml/badge.svg)](https://github.com/mulumex/skyfly/actions/workflows/ci.yml)
+[![License: MIT](https://img.shields.io/badge/license-MIT-white.svg)](LICENSE)
+[![Python 3.9+](https://img.shields.io/badge/python-3.9%2B-white.svg)](pyproject.toml)
+[![Platform: macOS](https://img.shields.io/badge/platform-macOS-black.svg)](#requirements)
+[![Any OpenAI-compatible model](https://img.shields.io/badge/models-Fireworks%20AI%20%C2%B7%20OpenCode%20Go%20%C2%B7%20local-white.svg)](#bring-a-model)
+
+</div>
+
+> **Skyfly** is the project hosted at [github.com/mulumex/skyfly](https://github.com/mulumex/skyfly);
+> the Python package and CLI are named **`openskydive`**.
+> It is an independent, open-source take on the *idea* behind OpenAI's Skydive — a continuous
+> screen feed, actions that stream while the model is still thinking, and a user who can
+> interrupt at any moment. It shares no code with Skydive and talks to no OpenAI servers.
+> See [RESEARCH.md](RESEARCH.md) for a survey of how other projects rebuilt the idea.
+
+---
+
+## What it does
+
+- **A tiny desktop pill.** 280×44 pt, pure black and bright white, always on top (even over full-screen apps), and draggable anywhere. Click the waveform button and talk — or expand it and type.
+- **It just does the task.** It works quietly, showing progress on the pill without narrating every click, then says the outcome: *"Opened Safari and searched for red pandas."* Stop it any time with the same button.
+- **Sees your screen.** A background thread captures the display and keeps only changed frames. Vision models get real screenshots; text-only local models get an on-device OCR "eyes" fallback (macOS Vision framework).
+- **Acts while the model is still writing.** The planner writes one command per line (`click 512 318`, `type "hello"`, `key cmd+t`, `scroll down 3`, …) and each line is parsed, safety-checked and executed the moment it completes.
+- **You always win.** Move the mouse and the current batch is abandoned and re-observed once; `Esc` hides the panel; the ■ button stops the job.
+- **Deterministic safety gate.** A plain risk classifier runs in front of every action — no model judging itself. Modes: `auto` (default for the pill), `review` (approve sensitive steps), `dry-run` (plan only), `guide` (point/annotate, never act).
+- **Bring any model.** First-class [Fireworks AI](#fireworks-ai) and [OpenCode Go](#opencode-go) support, local llama.cpp / Ollama / LM Studio with an OCR fallback, or any OpenAI-compatible endpoint. No vendor SDKs — one small stdlib streaming client.
+- **More than a pill.** A full CLI, a loopback HTTP API with a web UI, instant no-model commands, a Markdown transcript per session, and 117 offline tests.
+
+<p align="center">
+  <img src="docs/pill-expanded.png" alt="Skyfly pill expanded: event log, provider row with Connect, text input" width="420">
+</p>
+
+<p align="center"><sub>The expanded panel: event log, provider status + Connect, typed input. No mode chip — the pill just works.</sub></p>
+
+---
+
+## Requirements
+
+- macOS 14+ (capture uses `screencapture`/`sips`, input uses Quartz `CGEvent`, the pill uses AppKit via pyobjc)
+- Python 3.9+
+- An API key for a hosted vision model (**Fireworks AI** recommended) *or* a local OpenAI-compatible server (Ollama, LM Studio, llama.cpp, Atomic Chat)
 
 ## Install
 
 ```bash
+git clone https://github.com/mulumex/skyfly && cd skyfly
 python3 -m venv .venv && . .venv/bin/activate
-pip install -e '.[macos,text-eyes,test]'
+pip install -e '.[pill,text-eyes,test]'
 
-openskydive setup           # find your local model server, test it, save config
-openskydive doctor          # check permissions, model config, time a real capture
-openskydive demo            # fully offline demo: fake screen + fake model
+openskydive doctor     # permissions, model, timed screen capture
+openskydive demo       # 100% offline: fake screen + fake model, no key needed
 ```
 
-## Use a local model you already have
+`doctor` should report `screen rec.: granted`. For live control, macOS also needs
+**Accessibility** for the app that launches the CLI (System Settings → Privacy & Security →
+Accessibility). Without it the agent will not pretend: it says the permission is missing
+(and offers macOS's prompt) instead of clicking into the void. Opening apps and URLs still
+works without it because that uses LaunchServices (`open`).
 
-`openskydive setup` probes the usual OpenAI-compatible local servers —
-**Atomic Chat** (`127.0.0.1:1337`), **Ollama** (`11434`), **LM Studio**
-(`1234`), **llama.cpp** (`8080`) — picks an installed model, tests three
-things, and writes `~/.config/openskydive/config.json` so plain
-`openskydive run "..."` uses it from then on:
+---
+
+## Bring a model
+
+### Fireworks AI
+
+[Fireworks AI](https://fireworks.ai) serves open models — including vision-language models
+such as **DeepSeek V4.1 Flash** (`accounts/fireworks/models/deepseek-v4p1-flash`), Kimi K3,
+GLM 5.3 Flash, MiniMax M3.1 Flash and Qwen3.8 Max — through an OpenAI-compatible API.
+Skyfly talks to it directly: screenshots go to the model as images, commands come back
+as a stream, and nothing else is needed.
+
+```bash
+export FIREWORKS_API_KEY=fw_...            # https://fireworks.ai/account/api-keys
+
+openskydive connect --provider fireworks \
+  --model accounts/fireworks/models/deepseek-v4p1-flash
+
+openskydive pill                           # now runs on Fireworks AI
+# or one-off, without saving a config:
+openskydive run "open TextEdit and type hello" --live \
+  --provider fireworks --api-key "$FIREWORKS_API_KEY" \
+  --model accounts/fireworks/models/deepseek-v4p1-flash
+```
+
+`connect --provider fireworks` pings the model (and checks image support), then saves
+`provider`, `base_url`, `model` and `api_key` to `~/.config/openskydive/config.json`.
+Pick any model id from `https://api.fireworks.ai/inference/v1/models`. `FIREWORKS_API_KEY`
+is only ever read when the Fireworks provider (or `api.fireworks.ai` base URL) is selected.
+
+### OpenCode Go
+
+OpenCode Go's **`deepseek-v4.1-flash-fast`** ("DeepSeek V4.1 Flash 1214 Fast") at
+`reasoning_effort: medium` is another fast, vision-capable option:
+
+```bash
+openskydive connect --sign-in      # reuse the OpenCode app sign-in on this Mac (read-only)
+openskydive connect --api-key ...  # or a key from opencode.ai/console
+openskydive pill
+```
+
+`connect` reads the OpenCode app's own OAuth credential from
+`~/.local/share/opencode/opencode.db` (read-only) and sends it with the
+`x-opencode-session` header Go expects. An API key, if given, takes precedence;
+`OPENCODE_API_KEY` also works. Inside the pill, the **Connect** button opens a dialog to
+paste a key, switch to the sign-in, or open the console in your browser.
+
+### Local models (anything OpenAI-compatible)
+
+```bash
+openskydive setup     # probes Atomic Chat (1337), Ollama (11434), LM Studio (1234), llama.cpp (8080)
+```
+
+`setup` tests three things and saves the result:
 
 1. **Text** — does the model answer?
-2. **Vision** — does it accept images? If not (many small local models are
-   text-only), OpenSkydive switches on **local OCR eyes**: macOS's built-in
-   Vision framework reads every on-screen label with its position and gives
-   the model a compact `"label" at (x, y)` listing. Fully on-device, ~1 s per
-   changed frame, cached by frame.
-3. **Thinking** — if the model emits `reasoning_content` (llama.cpp reasoning
-   models), `extra_body: {"reasoning_budget": 0}` is saved so thinking stays
-   out of the command stream.
+2. **Vision** — does it accept images? If not, Skyfly enables **local OCR eyes**: macOS's
+   built-in Vision framework reads every on-screen label with its position and gives the
+   text model a compact `"label" at (x, y)` listing. Fully on-device, ~1 s per changed
+   frame, cached by frame. Only readable text is visible this way (unlabelled icons are
+   not), so prefer a vision model for real desktop work.
+3. **Thinking** — models that emit `reasoning_content` get `reasoning_budget: 0` so their
+   chain-of-thought stays out of the command stream.
 
-Pass `--base-url`/`--model` to `setup` for anything else. Precedence is
-flags > environment (`OPENSKYDIVE_BASE_URL`, `OPENSKYDIVE_MODEL`,
-`OPENSKYDIVE_API_KEY`/`OPENAI_API_KEY`) > saved config > defaults. Force
-either mode per run with `--text-eyes` / `--no-text-eyes`.
+Precedence is always: flags > environment (`OPENSKYDIVE_PROVIDER`, `OPENSKYDIVE_BASE_URL`,
+`OPENSKYDIVE_MODEL`, `OPENSKYDIVE_API_KEY`) > saved config > defaults.
 
-Text-eyes is honest about its limits: only readable text is visible to the
-model, so unlabelled icons can't be located; keyboard shortcuts, `open_app`,
-`open_url`, `scroll` and labelled targets work well. A vision model gives
-full-pixel grounding — point `base_url` at any hosted or local VLM when you
-have one.
-
-## OpenCode Go (fast, vision-capable)
-
-For real speed, use **OpenCode Go** with `deepseek-v4.1-flash-fast`
-("DeepSeek V4.1 Flash 1214 Fast") at `reasoning_effort: "medium"` — a
-vision-capable model, so no OCR fallback is needed (one round takes ~1–2 s
-instead of tens of seconds on a local 1.7B model).
-
-```bash
-openskydive connect --sign-in     # reuse the OpenCode app sign-in on this Mac
-openskydive connect --api-key ... # or paste a key from opencode.ai/console
-openskydive connect               # saved key, else sign-in, else $OPENCODE_API_KEY
-openskydive doctor                # shows provider + connection source
-openskydive pill                  # now uses OpenCode Go
-```
-
-What `connect` saves to `~/.config/openskydive/config.json`:
-
-```json
-{ "provider": "opencode-go",
-  "base_url": "https://opencode.ai/inference/go/openai/v1",
-  "model": "deepseek-v4.1-flash-fast",
-  "reasoning_effort": "medium",
-  "text_eyes": false }
-```
-
-- **Sign-in reuse**: the OpenCode app stores its OAuth credential in
-  `~/.local/share/opencode/opencode.db`; OpenSkydive reads it (read-only) and
-  sends it as the bearer token together with `x-opencode-session` and its own
-  `User-Agent`, which is what Go expects from non-OpenCode clients. No API key
-  is stored in that case.
-- **API key**: stored as `api_key` in the config; it takes precedence over the
-  sign-in. `OPENCODE_API_KEY` works too.
-- **In the pill**: expand the panel (▾) — the provider row shows
-  `DeepSeek V4.1 Fast · medium · via OpenCode sign-in`, and **Connect** opens
-  a dialog where you can paste an API key, switch to the OpenCode sign-in, or
-  open `opencode.ai/console` in your browser to get a key. Changes apply
-  immediately to the next request.
-- Any other model from the Go lineup works with
-  `--model <id> --reasoning-effort low|medium|high`.
-
-`doctor` should report `screen rec.: granted`. For live control macOS also
-needs **Accessibility** for your terminal app (System Settings → Privacy &
-Security → Accessibility). Without it, clicks and keypresses are silently
-ignored by the OS — `doctor` and `run` both warn you.
-
-### Permissions
-
-| Permission | Used for | If missing |
-| --- | --- | --- |
-| Screen Recording | `screencapture` frames | `capture failed: could not create image from display` |
-| Accessibility | posting mouse/keyboard events (Quartz CGEvent) | events are silently dropped; the live run warns |
-
-`pyobjc-framework-Quartz` is optional: without it the tool still plans, but
-actions are recorded instead of performed.
+---
 
 ## Use it
-
-```bash
-# Dry-run (default): the model plans, nothing on your screen is touched.
-openskydive run "open Safari and search for red pandas"
-
-# Live, with a human in the loop for risky steps:
-openskydive run "..." --mode review
-
-# Live, fully autonomous:
-openskydive run "..." --live
-
-# Guide only: point/annotate, never act:
-openskydive run "where do I change the chart type?" --mode guide
-
-# Any OpenAI-compatible endpoint:
-openskydive run "..." --live \
-  --base-url http://127.0.0.1:11434/v1 --model llama3.2-vision   # Ollama
-
-export OPENAI_API_KEY=...            # or OPENSKYDIVE_API_KEY
-export OPENSKYDIVE_BASE_URL=...      # default https://api.openai.com/v1
-export OPENSKYDIVE_MODEL=gpt-4o      # default gpt-4o
-```
-
-Other commands:
-
-```bash
-openskydive pill                     # floating desktop pill: talk, it acts and speaks back
-openskydive capture --out shot.jpg   # one frame to a file
-openskydive doctor                   # diagnostics
-openskydive run "scroll down" --voice --live   # needs ffmpeg + local Whisper
-```
 
 ### The desktop pill
 
 ```bash
-openskydive pill          # floating widget, top-right; uses your saved local model
+openskydive pill          # floating widget, top-right, uses your saved model
 openskydive pill --mute   # same, without spoken replies
 ```
 
-A small always-on-top pill appears in the top-right corner (a native AppKit
-overlay window that floats above other apps, including a full-screen editor):
+- **Click the waveform button and talk.** It pulses and animates while "Listening…",
+  shows your words as they transcribe on-device (Apple Speech framework), then switches to
+  a blue working state. Click again to finish early; it auto-stops at 8 s.
+- **Quiet while working.** No "Working on…" and no "Clicked at 120, 50" out loud — progress
+  is shown on the pill, and only the final result (or a safety skip / permission problem)
+  is spoken aloud.
+- **Drag it** anywhere from its body; it clamps to the screen edges and floats above
+  full-screen apps.
+- **Expand it** with the chevron: event log, provider status + **Connect**, a rounded text
+  capsule with a send arrow (Enter sends), and **Quit**. `Esc` collapses it.
+- **Permissions:** Screen Recording (frames), Accessibility (clicks/keys), Microphone
+  (voice input), Speech Recognition (on-device transcription). Each is requested by macOS
+  on first use; if the mic isn't available, the panel opens for typing instead.
 
-- **Small and draggable.** Collapsed, the pill is 280×44 pt in pure black and
-  bright white: a white waveform button, one line of text ("Talk or type…"),
-  a white chevron, and nothing else.
-  Drag it anywhere from its body (clicks still register on the button,
-  chevron, and panel controls). It stays on screen and above full-screen apps.
-- **Click the round waveform button and talk.** The button pulses amber with
-  animated bars while "Listening…", your words appear as they are transcribed
-  on-device (Apple Speech framework; nothing leaves the machine), then a blue
-  working state with a stop square while it acts. Click it again to stop; it
-  auto-stops listening after 8 s.
-- **No mode chip.** The pill just does the task: it defaults to `auto`
-  (others remain available via `--mode` or config `mode`: dry-run, review,
-  guide).
-- **Quiet while it works.** It does not narrate every step or say "working
-  on…"; the pill shows progress silently and speaks only the final result
-  ("Opened Safari and searched for red pandas"), a safety skip, or a
-  permission problem — using in-process speech synthesis that interrupts
-  itself when a newer phrase arrives.
-- **Click ■ while it works to stop.** You always win.
-- **Click the chevron** to expand a panel with the event log, the provider
-  row (status dot, `DeepSeek V4.1 Fast · medium`, and a **Connect** pill
-  button), a rounded input capsule with a circular send arrow for typed
-  requests (Enter sends) and **Quit**; press Esc to hide.
-- Interruption, annotations, `say`, `SCREEN UNCHANGED` feedback and the
-  safety gate are the same engine as the CLI.
+### CLI
 
-Permissions for the pill:
+```bash
+openskydive run "open Safari and search for red pandas"            # dry-run: plan only
+openskydive run "..." --live                                        # auto: actually act
+openskydive run "..." --mode review                                 # approve sensitive steps
+openskydive run "..." --mode guide                                  # point & annotate, never act
+openskydive run "..." --live --provider fireworks \
+  --model accounts/fireworks/models/deepseek-v4p1-flash
+openskydive capture --out shot.jpg
+openskydive doctor
+```
 
-| Permission | Needed for | Notes |
-| --- | --- | --- |
-| Microphone | voice input | macOS prompts on first click; without it the panel opens for typing |
-| Speech Recognition | on-device transcription | macOS prompts on first use |
-| Accessibility | clicking, typing, scrolling | **without it the agent cannot act**; it says so instead of pretending. `open_app`/`open_url` still work (`open` uses LaunchServices). Grant it in System Settings → Privacy & Security → Accessibility for the app that launches the pill (your terminal / Python) |
-
-The pill is started from a terminal (or a launcher script) with
-`openskydive pill &`. If a background-launched process's window does not
-appear, the AppKit window joins all Spaces at status level so it shows over
-full-screen apps too.
+Every session writes a text transcript to `~/.openskydive/transcripts/`
+(`--transcript-dir` to change it). Screen frames and audio are never persisted.
 
 ### Local server + web UI
 
 ```bash
-openskydive serve                    # http://127.0.0.1:8765 (loopback only)
-openskydive serve --port 9000 --mode guide
+openskydive serve                      # http://127.0.0.1:8765 (loopback only)
 ```
 
-`serve` keeps a continuous capture feed running and reuses your saved config
-(same local model, same OCR eyes). Open the URL for a small web UI: type a
-goal, pick a mode, watch streamed events, see the live screen preview, stop
-any time. Or drive it over HTTP:
+Serves a single-page UI (goal box, mode selector, streamed events, live screen preview,
+stop button) and a JSON API: `GET /health`, `/frame`, `/jobs`, `/jobs/<id>`;
+`POST /jobs`, `/run`, `/stop`, `/jobs/<id>/stop`. One job at a time; non-loopback bind
+addresses are refused because the server has no authentication.
 
-```bash
-curl -s localhost:8765/health
-curl -s -X POST localhost:8765/jobs -H 'Content-Type: application/json' \
-     -d '{"goal":"scroll down the page","mode":"dry-run"}'
-curl -s localhost:8765/jobs/<id>          # events + status
-curl -s -X POST localhost:8765/run -H 'Content-Type: application/json' \
-     -d '{"goal":"scroll down","mode":"dry-run"}'   # synchronous
-curl -s -X POST localhost:8765/stop       # or /jobs/<id>/stop
+### Instant commands (no model call)
+
+Trivial phrases — "scroll down", "copy", "new tab", "open Safari", "type hello" — run in
+milliseconds through the same safety gate, without touching the model.
+
+---
+
+## How it works
+
+```mermaid
+flowchart LR
+    S[Screen] -->|screencapture, changed frames + timestamps| B[FrameBuffer]
+    M[Microphone] -->|on-device Speech| T[Transcript]
+    B --> P[Planner model<br/>Fireworks AI / OpenCode Go / local]
+    T --> E
+    P -->|one command per line, streamed| E[Engine]
+    E --> G{Deterministic<br/>safety gate}
+    G -->|allowed / approved| X[Executor<br/>Quartz CGEvent]
+    G -->|blocked| L[Log / speak why]
+    X --> S
+    E -.->|point · box · arrow · say| O[Overlay]
+    U[You: move mouse, Stop, Esc] -.-> E
 ```
 
-Routes: `GET /`, `/health`, `/frame` (current JPEG), `/jobs`, `/jobs/<id>`;
-`POST /jobs`, `/run`, `/jobs/<id>/stop`, `/stop`. One job runs at a time
-(second submit → `409`). Review mode over HTTP has no interactive approver, so
-sensitive steps are denied (fail closed); use `auto` for live or `dry-run` to
-plan. The server refuses non-loopback bind addresses because it has no
-authentication.
+| Module | Role |
+| --- | --- |
+| `openskydive/pill.py` | Native AppKit floating pill: drawing, drag/click hit-testing, text box, Connect dialog, voice + job wiring (`pill`) |
+| `openskydive/engine.py` | Observe → plan → act loop: streaming execution, interruption, annotations, OCR eyes option |
+| `openskydive/commands.py` | Command grammar (normalized 0–1000 coords), streaming line splitter, strict validation |
+| `openskydive/safety.py` | Risk classifier, modes, gate with optional approver (fail-closed) |
+| `openskydive/executor.py` | Quartz CGEvent backend, user-mouse takeover detection, Accessibility gating, stop flag |
+| `openskydive/capture.py` | `screencapture` + `sips` capture, continuous `CaptureThread`, permission probes |
+| `openskydive/frames.py` | Display geometry (pixels ↔ points ↔ 0–1000), change-gated `FrameBuffer` |
+| `openskydive/planner.py` | Vision prompt and text-only OCR prompt builders |
+| `openskydive/llm.py` | Stdlib OpenAI-compatible SSE client (extra headers/body) + scripted fake for offline runs |
+| `openskydive/eyes.py` | On-device macOS Vision OCR fallback for text-only models |
+| `openskydive/speech_io.py` | Mic permission + AVAudioRecorder, on-device Speech transcription, in-process interruptible TTS |
+| `openskydive/narration.py` | Engine events → human phrases; speak-only-final policy; mode cycling |
+| `openskydive/opencode_go.py` · `openskydive/fireworks.py` | Provider presets: base URL, auth, headers, default model |
+| `openskydive/config.py` | Persisted `~/.config/openskydive/config.json` |
+| `openskydive/server.py` | Loopback HTTP server + job runner + web UI (`serve`) |
+| `openskydive/overlay.py` · `openskydive/voice.py` · `openskydive/transcript.py` | Tk annotation overlay, instant commands/record helper, Markdown transcripts |
 
-Every session writes a text transcript to `~/.openskydive/transcripts/`
-(override with `--transcript-dir`). Screen frames and audio are never saved.
+### The command language
 
-## The command language
-
-The model writes plain text; one command per line. Coordinates are normalized
-to `0..1000` on each axis so a plan is independent of display size or Retina
-scale.
+The model answers in plain text, one command per line. Coordinates are normalized to
+`0..1000` so the same plan works on any display size or Retina scale. Prose lines are
+ignored; a known verb with bad arguments is rejected and fed back to the model, never
+guessed.
 
 ```text
 click X Y [left|right|middle] [count]     double_click X Y
@@ -257,82 +246,60 @@ say "message"                             clear_overlay
 done "summary"                            fail "reason"
 ```
 
-Prose lines are ignored. A known verb with bad arguments is rejected and fed
-back to the model, never guessed.
+### Safety & privacy
 
-## How it works
+- **Deterministic gate, not vibes.** Typed text containing send/delete/pay/password/…
+  and chords like `cmd+q` are classified before execution. `review` waits for a human;
+  without an approver those steps are denied (fail closed). `dry-run` and `guide` never
+  act; `auto` acts and still lets you interrupt.
+- **Honest about permissions.** Without Accessibility, CGEvent commands fail with a clear
+  reason (and a prompt) instead of silently doing nothing.
+- **Local by default where possible.** OCR, transcription and speech synthesis run
+  on-device. Frames are only sent to the model provider you configure (Fireworks AI,
+  OpenCode Go, or your own local server).
+- **No media retained.** Sessions keep a text transcript only; screen frames and audio
+  are never written to disk by Skyfly.
+- **Loopback only.** `serve` refuses non-loopback bind addresses and has no auth — use an
+  SSH tunnel or Tailscale if you need remote access.
 
-```
- capture thread ──changed frames, timestamped──▶ FrameBuffer
-                                                   │
-               goal + history + last frames ◀─────┘
-                          │
-                    planner model (streams one command per line)
-                          │ line complete
-                          ▼
-            parse ─▶ safety gate ─▶ approve? ─▶ executor (CGEvent) ─▶ desktop
-                          │                            │
-                          └──── overlay (point/box/say)└─ user moved mouse? abort batch
-```
-
-| Module | Role |
-| --- | --- |
-| `openskydive/frames.py` | Display geometry, normalized→point mapping, `FrameBuffer` with change gating and condition-variable wakeups |
-| `openskydive/capture.py` | `screencapture` + `sips` capture, continuous `CaptureThread`, `SyntheticCapture` for tests, permission probes |
-| `openskydive/commands.py` | Command grammar, streaming line splitter, strict argument validation |
-| `openskydive/safety.py` | Risk classifier, modes, gate with optional approver (fail-closed) |
-| `openskydive/executor.py` | Quartz CGEvent backend, `NullBackend` for tests, user-mouse-movement detection, stop flag |
-| `openskydive/llm.py` | Stdlib OpenAI-compatible SSE client yielding complete lines, `extra_body` merging; `ScriptedClient` for offline runs |
-| `openskydive/planner.py` | Vision prompt (frames with relative ages, history, change feedback) and text-only OCR prompt |
-| `openskydive/engine.py` | Observe → plan → act loop with interruption, annotation handling and optional OCR eyes |
-| `openskydive/eyes.py` | On-device macOS Vision OCR screen→text fallback for text-only models, cached per frame |
-| `openskydive/config.py` | Persisted `~/.config/openskydive/config.json` settings |
-| `openskydive/opencode_go.py` | OpenCode Go provider: API key / local OpenCode sign-in, required headers, session id, default model + reasoning effort |
-| `openskydive/server.py` | Loopback HTTP server, job runner, and single-page web UI (`serve`) |
-| `openskydive/pill.py` | Native AppKit floating pill: drawing, click hit-testing, text box, voice/job wiring (`pill`) |
-| `openskydive/speech_io.py` | Mic permission + AVAudioRecorder capture, on-device Speech transcription, interruptible in-process TTS |
-| `openskydive/narration.py` | Turns engine events into short spoken lines; mode cycling |
-| `openskydive/overlay.py` | Tkinter transparent overlay + recording `NullOverlay`; CLI (`setup`, `connect`, `doctor`, `run`, `pill`, `serve`, `capture`, `demo`) |
-| `openskydive/voice.py` | Instant spoken commands, optional record/transcribe, `say` speech output |
-| `openskydive/transcript.py` | Markdown session transcripts |
+---
 
 ## Testing
 
 ```bash
-pytest                       # 109 offline tests, no display/key/network needed
-openskydive demo             # scripted end-to-end run through the real engine
+pytest           # 117 offline tests — no display, network, API key or permissions needed
+openskydive demo # scripted end-to-end run through the real engine
 ```
 
-The offline suite covers: command parsing (valid, malformed, prose, fenced,
-bulleted), geometry mapping and clamping, change-gated buffering and wakeups,
-risk classification and every mode, the engine (coordinates, streaming,
-gating, dry-run, guide annotations, fail/max-step, user interruption), prompt
-construction, SSE stream chunking and auth/headers, instant commands, the
-text-only OCR prompt path and eyes cache, config round-trip and precedence,
-event narration, the speaker queue/interruption, Accessibility gating, the
-local server endpoints, and the CLI demo.
+Coverage includes command parsing (valid, malformed, prose, fenced, bulleted), geometry
+mapping, change-gated buffering and wakeups, risk classification and every mode, the
+engine (streaming execution, gating, dry-run, guide annotations, fail/max-step, user
+takeover — including the single-interruption regression), prompt construction, SSE
+streaming, provider presets and headers (Fireworks AI, OpenCode Go), text-eyes prompting
+and caching, event narration + speak-only-final policy, the speaker queue, Accessibility
+gating, the HTTP server endpoints, and the CLI demo.
 
-An end-to-end check against the real machine is also possible without an API
-key: point `--base-url` at a local server that returns canned SSE chunks. In
-dry-run, the log shows the planned click blocked by the gate and the pointer
-never moves. Live input needs Accessibility; verify posting with
-`openskydive doctor` first.
+Live checks: `openskydive doctor` times a real capture and pings your configured model; an
+end-to-end dry-run against a local fake SSE server verifies real frames reach the model and
+dry-run blocks clicks without moving the pointer.
 
 ## Limitations (honest)
 
-- **Not Skydive's speed.** Skydive streams live video, audio tokens and uses a
-  dedicated model stack. This tool sends the changed-frame sequence per model
-  round to an ordinary vision model, sampled at ~2 fps by default. Model
-  round-trips dominate latency.
-- **No realtime voice.** Voice input is record-then-transcribe with a local
-  Whisper; replies by text or macOS `say`. No barge-in.
-- **Classifiers, not semantics.** The safety gate is substring/pattern based.
-  Use `review` or `dry-run` on anything you care about.
-- **macOS first.** Capture (`screencapture`/`sips`) and input (Quartz CGEvent)
-  are macOS implementations behind small interfaces; ports are welcome.
-- **Weak vision models mis-ground clicks.** The gate and change-feedback
-  catch some no-ops, not bad judgement. A strong vision model matters.
+- **Not Skydive's speed or stack.** No live video/audio token streaming and no activation
+  probes; a public vision model is called once per round with the changed frames. Fast
+  models (DeepSeek V4.1 Flash on Fireworks, for example) bring a round down to ~1 s.
+- **The gate is a classifier.** Substring/pattern based, not semantic. Use `review` or
+  `dry-run` for anything you care about.
+- **macOS-first.** Capture, input, OCR, speech and the pill are macOS implementations
+  behind small interfaces; ports are welcome.
+- **Weak vision models mis-ground clicks.** Screen-changed feedback catches no-ops, not
+  bad judgement. Pick a capable vision model.
+- **The local text-only OCR path sees text only.** Unlabelled icons can't be located.
 
 ## License
 
-MIT — see [LICENSE](LICENSE).
+MIT © Skyfly contributors — see [LICENSE](LICENSE).
+
+*Skyfly / OpenSkydive is an independent project, not affiliated with or endorsed by OpenAI,
+Fireworks AI, or OpenCode. OpenAI, ChatGPT, Skydive, Fireworks AI and OpenCode are
+trademarks of their respective owners.*

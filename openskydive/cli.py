@@ -207,7 +207,7 @@ def _probe_model(base_url: str, model: str, timeout: float = 60.0,
 # ---------------------------------------------------------------------------
 
 def _settings(args) -> dict:
-    from . import opencode_go
+    from . import fireworks, opencode_go
 
     file_cfg = load_config()
     env = os.environ
@@ -218,6 +218,7 @@ def _settings(args) -> dict:
         or ""
     )
     wants_go = str(provider).lower() in ("opencode-go", "opencode_go", "opencode")
+    wants_fireworks = str(provider).lower() in ("fireworks", "fireworks-ai", "fireworks_ai")
     explicit_base = (
         getattr(args, "base_url", None)
         or env.get("OPENSKYDIVE_BASE_URL")
@@ -225,15 +226,27 @@ def _settings(args) -> dict:
     )
     if wants_go and not explicit_base:
         explicit_base = opencode_go.DEFAULT_BASE_URL
+    if wants_fireworks and not explicit_base:
+        explicit_base = fireworks.DEFAULT_BASE_URL
     base_url = (explicit_base or "https://api.openai.com/v1").rstrip("/")
     is_go = wants_go or opencode_go.is_opencode_go({"base_url": base_url})
+    is_fireworks = (not is_go) and (
+        wants_fireworks or fireworks.is_fireworks({"base_url": base_url})
+    )
     if is_go:
         provider = "opencode-go"
+    elif is_fireworks:
+        provider = "fireworks"
+    default_model = "gpt-4o"
+    if is_go:
+        default_model = opencode_go.DEFAULT_MODEL
+    elif is_fireworks:
+        default_model = fireworks.DEFAULT_MODEL
     model = (
         getattr(args, "model", None)
         or env.get("OPENSKYDIVE_MODEL")
         or file_cfg.get("model")
-        or (opencode_go.DEFAULT_MODEL if is_go else "gpt-4o")
+        or default_model
     )
     if is_go:
         # Only an explicit/saved key lives in settings. OPENCODE_API_KEY and
@@ -246,6 +259,15 @@ def _settings(args) -> dict:
             or file_cfg.get("reasoning_effort")
             or opencode_go.DEFAULT_EFFORT
         )
+    elif is_fireworks:
+        api_key = (
+            getattr(args, "api_key", None)
+            or file_cfg.get("api_key")
+            or env.get("OPENSKYDIVE_API_KEY")
+            or env.get("FIREWORKS_API_KEY")
+            or None
+        )
+        effort = getattr(args, "reasoning_effort", None) or file_cfg.get("reasoning_effort")
     else:
         api_key = (
             getattr(args, "api_key", None)
@@ -283,7 +305,7 @@ def _settings(args) -> dict:
 
 
 def _llm_config(settings: dict) -> LLMConfig:
-    from . import opencode_go
+    from . import fireworks, opencode_go
 
     cfg = LLMConfig(
         base_url=settings["base_url"],
@@ -292,7 +314,8 @@ def _llm_config(settings: dict) -> LLMConfig:
         max_tokens=int(settings["max_tokens"]),
         extra_body=dict(settings["extra_body"]),
     )
-    return opencode_go.apply(cfg, settings)
+    cfg = opencode_go.apply(cfg, settings)
+    return fireworks.apply(cfg, settings)
 
 
 def _probe_headers(cfg: LLMConfig) -> dict:
@@ -406,6 +429,10 @@ def cmd_doctor(args) -> int:
         info = opencode_go.connection_info(s)
         print(f"  provider:    OpenCode Go — {'connected via ' + info['source'] if info['connected'] else 'NOT connected'}; "
               f"reasoning={info['effort']}")
+    elif s.get("provider") == "fireworks":
+        from . import fireworks
+        key = fireworks.resolve_key(s)
+        print(f"  provider:    Fireworks AI — {'key set' if key else 'NO API KEY (set FIREWORKS_API_KEY)'}")
     print(f"  config:      {config_path()}" + ("" if os.path.exists(config_path()) else " (not created — run `openskydive setup`)"))
     if s["text_eyes"]:
         from .eyes import vision_available
@@ -445,64 +472,97 @@ def cmd_doctor(args) -> int:
 
 
 def cmd_connect(args) -> int:
-    """Connect OpenCode Go: paste an API key and/or use the OpenCode sign-in."""
-    from . import opencode_go
+    """Connect a hosted provider: OpenCode Go (key or sign-in) or Fireworks AI."""
+    from . import fireworks, opencode_go
 
     provider = (args.provider or "opencode-go").lower()
-    if provider not in ("opencode-go", "opencode_go", "opencode"):
-        print("connect currently supports: opencode-go", file=sys.stderr)
-        return 2
     existing = load_config()
-    api_key = args.api_key
-    token = None
-    source = ""
-    if api_key:
-        token, source = api_key.strip(), "api key"
-    else:
-        # Prefer a previously saved key unless --sign-in was requested.
-        if not args.sign_in and existing.get("api_key"):
-            token, source = str(existing["api_key"]).strip(), "saved api key"
+    probe_needed = True
+
+    if provider in ("opencode-go", "opencode_go", "opencode"):
+        api_key = args.api_key
+        token, source = None, ""
+        if api_key:
+            token, source = api_key.strip(), "api key"
+        else:
+            # Prefer a previously saved key unless --sign-in was requested.
+            if not args.sign_in and existing.get("api_key") and existing.get("provider") == "opencode-go":
+                token, source = str(existing["api_key"]).strip(), "saved api key"
+            if not token:
+                token, source = opencode_go.resolve_token({"api_key": None})
         if not token:
-            token, source = opencode_go.resolve_token({"api_key": None})
-    if not token:
-        print(
-            "No OpenCode Go credentials found.\n"
-            "Either paste an API key from https://opencode.ai/console :\n"
-            "  openskydive connect --api-key <your key>\n"
-            "or sign in to the OpenCode app on this Mac and run `openskydive connect` again."
+            print(
+                "No OpenCode Go credentials found.\n"
+                "Either paste an API key from https://opencode.ai/console :\n"
+                "  openskydive connect --api-key <your key>\n"
+                "or sign in to the OpenCode app on this Mac and run `openskydive connect` again."
+            )
+            return 1
+        values = opencode_go.connect_config(api_key=api_key, model=args.model,
+                                            effort=args.reasoning_effort)
+        if not api_key:
+            if args.sign_in or not existing.get("api_key") or existing.get("provider") != "opencode-go":
+                values.pop("api_key", None)
+        merged = dict(existing)
+        merged.update(values)
+        if args.sign_in:
+            merged.pop("api_key", None)
+        cfg = LLMConfig(base_url=merged["base_url"], model=merged["model"], api_key=token)
+        cfg = opencode_go.apply(cfg, merged)
+        label = "OpenCode Go"
+    elif provider in ("fireworks", "fireworks-ai", "fireworks_ai"):
+        token = (
+            args.api_key
+            or os.environ.get("FIREWORKS_API_KEY")
+            or (existing.get("api_key") if existing.get("provider") == "fireworks" else None)
         )
-        return 1
-    values = opencode_go.connect_config(api_key=api_key, model=args.model,
-                                        effort=args.reasoning_effort)
-    if not api_key:
-        # Using sign-in (or a previously saved key): do not pin a new key.
-        if args.sign_in or not existing.get("api_key"):
-            values.pop("api_key", None)
-    merged = dict(existing)
-    merged.update(values)
-    if args.sign_in:
-        merged.pop("api_key", None)
-    cfg = LLMConfig(base_url=merged["base_url"], model=merged["model"],
-                    api_key=token)
-    cfg = opencode_go.apply(cfg, merged)
-    t0 = time.time()
-    probe = _probe_model(cfg.base_url, cfg.model, headers=_probe_headers(cfg),
-                         extra_body=cfg.extra_body, timeout=60.0)
-    dt = time.time() - t0
-    if not probe["reachable"]:
-        print(f"OpenCode Go test failed: {probe['error']}")
-        return 1
-    path = save_config(merged)
-    who = f" ({source})" if source else ""
-    print(f"Connected to OpenCode Go{who}")
-    print(f"  model:      {cfg.model}  (reasoning={cfg.extra_body.get('reasoning_effort')})")
-    print(f"  vision:     {'yes' if probe['vision'] else 'no — will use local OCR eyes'}")
-    print(f"  ping:       OK in {dt:.2f}s")
-    if not probe["vision"]:
-        merged["text_eyes"] = True
+        if not token:
+            print(
+                "No Fireworks AI API key found.\n"
+                "Create one at https://fireworks.ai/account/api-keys and pass it:\n"
+                "  openskydive connect --provider fireworks --api-key <your key>\n"
+                "or set FIREWORKS_API_KEY in your environment."
+            )
+            return 1
+        model = args.model or os.environ.get("FIREWORKS_MODEL") or (
+            existing.get("model") if existing.get("provider") == "fireworks" else None
+        ) or fireworks.DEFAULT_MODEL
+        values = fireworks.connect_config(api_key=token, model=model,
+                                          base_url=args.base_url)
+        if args.reasoning_effort:
+            values["reasoning_effort"] = args.reasoning_effort
+        merged = dict(existing)
+        merged.update(values)
+        cfg = LLMConfig(base_url=merged["base_url"], model=merged["model"], api_key=token)
+        cfg = fireworks.apply(cfg, merged)
+        label = "Fireworks AI"
+        source = "api key"
+    else:
+        print("connect supports: opencode-go (default), fireworks", file=sys.stderr)
+        return 2
+
+    path = ""
+    if probe_needed:
+        t0 = time.time()
+        probe = _probe_model(cfg.base_url, cfg.model, headers=_probe_headers(cfg),
+                             extra_body=cfg.extra_body, timeout=60.0)
+        dt = time.time() - t0
+        if not probe["reachable"]:
+            print(f"{label} test failed: {probe['error']}")
+            return 1
+        if not probe["vision"]:
+            merged["text_eyes"] = True
         path = save_config(merged)
-    print(f"  config:     {path}")
-    print(f"  browser:    {opencode_go.CONSOLE_URL}")
+        print(f"Connected to {label} ({source})")
+        print(f"  model:      {cfg.model}"
+              + (f"  (reasoning={cfg.extra_body.get('reasoning_effort')})" if cfg.extra_body.get("reasoning_effort") else ""))
+        print(f"  vision:     {'yes' if probe['vision'] else 'no — will use local OCR eyes'}")
+        print(f"  ping:       OK in {dt:.2f}s")
+        print(f"  config:     {path}")
+        if label == "OpenCode Go":
+            print(f"  browser:    {opencode_go.CONSOLE_URL}")
+        else:
+            print(f"  browser:    https://fireworks.ai/models")
     return 0
 
 
@@ -763,6 +823,9 @@ def cmd_pill(args) -> int:
         info = opencode_go.connection_info(s)
         conn = (f" | provider: OpenCode Go ({'connected via ' + info['source'] if info['connected'] else 'NOT connected'})"
                 f" reasoning={info['effort']}")
+    elif s.get("provider") == "fireworks":
+        from . import fireworks
+        conn = f" | provider: Fireworks AI ({'key set' if fireworks.resolve_key(s) else 'NO API KEY'})"
     print(f"OpenSkydive pill starting — model: {cfg.model} @ {cfg.base_url} | mode: {mode} | "
           f"eyes: {'local OCR' if s['text_eyes'] else 'images'}{conn}", flush=True)
     try:
