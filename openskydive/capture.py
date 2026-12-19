@@ -79,6 +79,24 @@ def display_geometry(image_width: int, image_height: int) -> DisplayGeometry:
         )
 
 
+def geometry_for_frame(source, frame) -> DisplayGeometry:
+    """The display geometry to use for coordinate mapping.
+
+    Frames are downscaled (e.g. 1280×832) but mouse events are posted in
+    screen points (e.g. 1470×956). Mapping normalized 0..1000 coordinates
+    with the frame's pixel size instead of the real display size would send
+    every click ~13% up-and-left of its target. Prefer the capture source's
+    real display geometry, falling back to Quartz and then the frame size.
+    """
+    geo = getattr(source, "geometry", None)
+    if isinstance(geo, DisplayGeometry) and geo.width_pt > 0 and geo.height_pt > 0:
+        return geo
+    try:
+        return display_geometry(frame.width, frame.height)
+    except Exception:
+        return DisplayGeometry(frame.width, frame.height, float(frame.width), float(frame.height))
+
+
 class MacScreenCapture:
     """Captures the main display as a downscaled JPEG."""
 

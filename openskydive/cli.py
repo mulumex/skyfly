@@ -37,6 +37,7 @@ from .capture import (
     MacScreenCapture,
     SyntheticCapture,
     accessibility_permission,
+    geometry_for_frame,
     screen_capture_permission,
 )
 from .config import config_path, load_config, save_config
@@ -678,8 +679,7 @@ def cmd_run(args) -> int:
 
     try:
         probe = source.capture()
-        executor.geometry = source.geometry or DisplayGeometry(
-            probe.width, probe.height, float(probe.width), float(probe.height))
+        executor.geometry = geometry_for_frame(source, probe)
         buffer.push(probe)
     except Exception as exc:
         print(f"cannot capture the screen: {exc}", file=sys.stderr)
@@ -693,6 +693,7 @@ def cmd_run(args) -> int:
         approver=_terminal_approver() if mode is Mode.REVIEW else None,
         overlay=overlay, on_event=_print,
         max_rounds=int(s["max_steps"]), transcript=transcript, eyes=eyes,
+        settle_seconds=0.6, wait_fresh=True,
     )
 
     def _sigint(_signum, _frame):

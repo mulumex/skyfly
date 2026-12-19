@@ -30,10 +30,11 @@ Talk to a tiny floating pill. It sees your screen, does the task, and tells you 
 - **It just does the task.** It works quietly, showing progress on the pill without narrating every click, then says the outcome: *"Opened Safari and searched for red pandas."* Stop it any time with the same button.
 - **Sees your screen.** A background thread captures the display and keeps only changed frames. Vision models get real screenshots; text-only local models get an on-device OCR "eyes" fallback (macOS Vision framework).
 - **Acts while the model is still writing.** The planner writes one command per line (`click 512 318`, `type "hello"`, `key cmd+t`, `scroll down 3`, …) and each line is parsed, safety-checked and executed the moment it completes.
+- **Grounded clicks.** Every frame sent to the model carries a faint 0–1000 coordinate grid with 200/400/600/800 labels so targets can be located precisely. Normalized coordinates are mapped with the *real display size in points* (not the downscaled screenshot size), and after each acting round the engine waits for a capture taken after the action had time to land before planning again. `open_app` reports failures instead of claiming success.
 - **You always win.** Move the mouse and the current batch is abandoned and re-observed once; `Esc` hides the panel; the ■ button stops the job.
 - **Deterministic safety gate.** A plain risk classifier runs in front of every action — no model judging itself. Modes: `auto` (default for the pill), `review` (approve sensitive steps), `dry-run` (plan only), `guide` (point/annotate, never act).
 - **Bring any model.** First-class [Fireworks AI](#fireworks-ai) and [OpenCode Go](#opencode-go) support, local llama.cpp / Ollama / LM Studio with an OCR fallback, or any OpenAI-compatible endpoint. No vendor SDKs — one small stdlib streaming client.
-- **More than a pill.** A full CLI, a loopback HTTP API with a web UI, instant no-model commands, a Markdown transcript per session, and 117 offline tests.
+- **More than a pill.** A full CLI, a loopback HTTP API with a web UI, instant no-model commands, a Markdown transcript per session, and 125 offline tests.
 
 <p align="center">
   <img src="docs/pill-expanded.png" alt="Skyfly pill expanded: event log, provider row with Connect, text input" width="420">
@@ -267,7 +268,7 @@ done "summary"                            fail "reason"
 ## Testing
 
 ```bash
-pytest           # 117 offline tests — no display, network, API key or permissions needed
+pytest           # 125 offline tests — no display, network, API key or permissions needed
 openskydive demo # scripted end-to-end run through the real engine
 ```
 
@@ -277,7 +278,9 @@ engine (streaming execution, gating, dry-run, guide annotations, fail/max-step, 
 takeover — including the single-interruption regression), prompt construction, SSE
 streaming, provider presets and headers (Fireworks AI, OpenCode Go), text-eyes prompting
 and caching, event narration + speak-only-final policy, the speaker queue, Accessibility
-gating, the HTTP server endpoints, and the CLI demo.
+gating, the HTTP server endpoints, coordinate-grid grounding, display-point
+mapping (regression test for the 1280×832 vs 1470×956 click offset), fresh-frame
+waits, and the CLI demo.
 
 Live checks: `openskydive doctor` times a real capture and pings your configured model; an
 end-to-end dry-run against a local fake SSE server verifies real frames reach the model and

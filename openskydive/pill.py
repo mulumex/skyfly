@@ -30,6 +30,7 @@ from .capture import (
     CaptureThread,
     MacScreenCapture,
     accessibility_permission,
+    geometry_for_frame,
 )
 from .engine import Engine
 from .executor import Executor, make_backend
@@ -892,15 +893,17 @@ class PillApp(NSObject):
                 self.q.put(("finished", "error",
                             "No screen frames — check Screen Recording permission"))
                 return
-            geo = DisplayGeometry(latest.width, latest.height,
-                                  float(latest.width), float(latest.height))
+            # Map 0..1000 coordinates with the REAL display size (points),
+            # never the downscaled screenshot size.
+            geo = geometry_for_frame(self.source, latest)
             executor = Executor(self.backend_factory(), geometry=geo)
             self._executor = executor
             engine = Engine(
                 self.client_factory(), self.buffer, executor,
                 mode=Mode(mode), approver=None, overlay=NullOverlay(),
                 on_event=lambda t: self.q.put(("event", t)),
-                max_rounds=self.max_steps, settle_seconds=0.4, eyes=self.eyes,
+                max_rounds=self.max_steps, settle_seconds=0.6, eyes=self.eyes,
+                wait_fresh=True,
             )
             outcome = engine.run_goal(goal)
             self.q.put(("finished", outcome.status, outcome.summary,

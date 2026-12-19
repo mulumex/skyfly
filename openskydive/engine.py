@@ -52,6 +52,7 @@ class Engine:
         settle_seconds: float = 0.4,
         transcript: Optional[Transcript] = None,
         eyes=None,
+        wait_fresh: bool = False,
     ) -> None:
         self.client = client
         self.buffer = buffer
@@ -63,6 +64,9 @@ class Engine:
         self.max_rounds = max_rounds
         self.settle_seconds = settle_seconds
         self.transcript = transcript
+        # When True (real capture feed), wait after each acting round for a
+        # frame captured *after* the actions had time to land before looking.
+        self.wait_fresh = wait_fresh
         # Optional TextEyes: when set, the screen is described with local OCR
         # and the model is prompted as text-only (no image parts).
         self.eyes = eyes
@@ -113,6 +117,7 @@ class Engine:
         outcome = RunOutcome(goal=goal, status="max_steps")
         last_index = -1
         last_fingerprint: Optional[str] = None
+        wait_since: Optional[float] = None
 
         self._say(f"goal: {goal} (mode={self.mode.value})")
 
@@ -122,6 +127,14 @@ class Engine:
                 outcome.status = "stopped"
                 outcome.summary = "stopped by user"
                 break
+
+            if wait_since is not None:
+                if self.settle_seconds > 0:
+                    time.sleep(self.settle_seconds)
+                if self.wait_fresh:
+                    # Look at a capture taken after our actions had time to land.
+                    self.buffer.wait_for_frame_after(wait_since, timeout=1.5)
+                wait_since = None
 
             frames = self._fresh_frames(last_index)
             if not frames:
@@ -232,8 +245,9 @@ class Engine:
                 outcome.summary = "stopped by user"
                 break
 
-            # Let the screen settle, then look again.
-            time.sleep(self.settle_seconds)
+            # The screen needs a moment to react; the next round waits for a
+            # frame captured after this point before planning again.
+            wait_since = time.monotonic()
             _ = interrupted  # handled via history above
 
         outcome.history = history

@@ -30,7 +30,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any, Callable, Dict, List, Optional
 
 from . import __version__
-from .capture import accessibility_permission, screen_capture_permission
+from .capture import accessibility_permission, geometry_for_frame, screen_capture_permission
 from .engine import Engine
 from .executor import Executor, NullBackend, make_backend
 from .frames import DisplayGeometry, FrameBuffer
@@ -194,8 +194,7 @@ class AgentServer:
                     latest = got
                 geo = None
                 if latest is not None:
-                    geo = DisplayGeometry(latest.width, latest.height,
-                                          float(latest.width), float(latest.height))
+                    geo = geometry_for_frame(self.source, latest)
                 backend = self.backend_factory()
                 executor = Executor(backend, geometry=geo)
                 self._current_executor = executor
@@ -210,6 +209,7 @@ class AgentServer:
                     max_rounds=int(self.settings.get("max_steps") or 25),
                     settle_seconds=self.settle_seconds,
                     eyes=self.eyes,
+                    wait_fresh=True,
                 )
                 self._current_engine = engine
                 outcome = engine.run_goal(job.goal)

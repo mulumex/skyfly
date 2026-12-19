@@ -93,12 +93,32 @@ class FrameBuffer:
         with self._lock:
             self._latest = frame
             if frame.fingerprint == self._last_fingerprint:
+                # Even unchanged captures refresh ``latest``; wake waiters so
+                # they can observe the new capture timestamp.
+                self._changed.notify_all()
                 return False
             self._last_fingerprint = frame.fingerprint
             self._frames.append(frame)
             self._count += 1
             self._changed.notify_all()
             return True
+
+    def wait_for_frame_after(self, mono: float, timeout: float) -> Optional[Frame]:
+        """Wait until a capture newer than ``mono`` (monotonic) exists.
+
+        Used after actions to make sure the next look is at a frame captured
+        *after* the action had time to take effect, not a stale buffered one.
+        Returns that frame, or the latest frame on timeout, or None if empty.
+        """
+        deadline = time.monotonic() + max(0.0, timeout)
+        with self._changed:
+            while True:
+                if self._latest is not None and self._latest.captured_mono > mono:
+                    return self._latest
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    return self._latest
+                self._changed.wait(remaining)
 
     @property
     def latest(self) -> Optional[Frame]:

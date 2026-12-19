@@ -207,10 +207,16 @@ class QuartzBackend:
         return (float(loc.x), float(loc.y))
 
     def open_app(self, name):
-        subprocess.run(["open", "-a", name], check=False)
+        proc = subprocess.run(["open", "-a", name], stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        if proc.returncode != 0:
+            detail = proc.stderr.decode("utf-8", "replace").strip() or f"could not open app {name!r}"
+            raise RuntimeError(detail)
 
     def open_url(self, url):
-        subprocess.run(["open", url], check=False)
+        proc = subprocess.run(["open", url], stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        if proc.returncode != 0:
+            detail = proc.stderr.decode("utf-8", "replace").strip() or f"could not open {url!r}"
+            raise RuntimeError(detail)
 
 
 def make_backend() -> Backend:

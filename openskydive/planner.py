@@ -8,10 +8,83 @@ line, which the engine executes as each line completes.
 
 from __future__ import annotations
 
+import io
 from typing import Iterable, List, Optional
 
 from .frames import Frame, relative_times
 from .llm import image_part, text_part
+
+# Small cache of grid-annotated frames keyed by raw frame fingerprint.
+_GRID_CACHE: dict = {}
+_GRID_CACHE_MAX = 8
+
+
+def annotate_for_model(frame: Frame) -> Frame:
+    """Draw a faint 0..1000 coordinate grid + labels onto a copy of the frame.
+
+    Visual anchors make vision models far better at turning a target they can
+    see into normalized coordinates. Falls back to the raw frame when Pillow
+    is unavailable. Cached by frame fingerprint so unchanged frames are cheap.
+    """
+    cached = _GRID_CACHE.get(frame.fingerprint)
+    if cached is not None:
+        return cached
+    try:
+        from PIL import Image, ImageDraw, ImageFont  # type: ignore
+    except Exception:
+        return frame
+    try:
+        img = Image.open(io.BytesIO(frame.image)).convert("RGB")
+        w, h = img.size
+        overlay = Image.new("RGBA", (w, h), (0, 0, 0, 0))
+        draw = ImageDraw.Draw(overlay)
+        for i in range(1, 10):
+            x = int(round(w * i / 10.0))
+            y = int(round(h * i / 10.0))
+            draw.line([(x, 0), (x, h)], fill=(255, 255, 255, 44), width=1)
+            draw.line([(0, y), (w, y)], fill=(255, 255, 255, 44), width=1)
+        draw.rectangle([0, 0, w - 1, h - 1], outline=(255, 255, 255, 95), width=2)
+        font = None
+        for path in ("/System/Library/Fonts/Helvetica.ttc",
+                     "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf"):
+            try:
+                font = ImageFont.truetype(path, 15)
+                break
+            except Exception:
+                continue
+        if font is None:
+            font = ImageFont.load_default()
+        for v in (200, 400, 600, 800):
+            x = int(round(w * v / 1000.0))
+            y = int(round(h * v / 1000.0))
+            for (tx, ty) in ((x + 4, 4), (4, y + 4)):
+                label = str(v)
+                try:
+                    bbox = draw.textbbox((tx, ty), label, font=font)
+                except Exception:
+                    bbox = (tx, ty, tx + 30, ty + 14)
+                draw.rectangle([bbox[0] - 3, bbox[1] - 2, bbox[2] + 3, bbox[3] + 2],
+                               fill=(0, 0, 0, 170))
+                draw.text((tx, ty), label, fill=(255, 255, 255, 240), font=font)
+        merged = Image.alpha_composite(img.convert("RGBA"), overlay).convert("RGB")
+        out = io.BytesIO()
+        merged.save(out, format="JPEG", quality=86)
+        annotated = Frame(
+            index=frame.index,
+            image=out.getvalue(),
+            mime="image/jpeg",
+            width=w,
+            height=h,
+            captured_at=frame.captured_at,
+            captured_mono=frame.captured_mono,
+            fingerprint=frame.fingerprint + "-grid",
+        )
+        if len(_GRID_CACHE) >= _GRID_CACHE_MAX:
+            _GRID_CACHE.pop(next(iter(_GRID_CACHE)))
+        _GRID_CACHE[frame.fingerprint] = annotated
+        return annotated
+    except Exception:
+        return frame
 
 SYSTEM_PROMPT = """You control this computer. You see screen frames and act by writing ONE command per line. Each line runs the moment you finish it, while you are still writing the next one, so write useful commands first and explain afterwards (or not at all).
 
@@ -34,12 +107,17 @@ Commands (coordinates are 0..1000 on each axis, origin top-left):
   done "one-line summary of what was accomplished"
   fail "why the task cannot be completed"
 
+Coordinate grid:
+- Every frame has a faint 10x10 reference grid drawn on it. The vertical lines are x=100, 200, ..., 900 and the horizontal lines are y=100, 200, ..., 900. Labels 200, 400, 600, 800 appear along the top edge (x) and the left edge (y).
+- Coordinates are 0..1000 across the whole image: (0, 0) is the top-left corner, (1000, 1000) the bottom-right. The right edge of the image is x=1000 and the bottom edge is y=1000.
+
 Rules:
 - One command per line. Bare prose lines are ignored.
-- Coordinates refer to the frames in THIS message. Be precise about the centre of the target.
-- Prefer completing the goal in as few commands as possible, but verify from the next frames that each step worked before moving on.
+- Before clicking, locate the target using the grid: find the grid cell that contains it, then estimate the centre of the label, button or icon inside that cell. Click the centre, not an edge.
+- Double-check that the target really is what the goal asks for: read its visible label first. If you cannot see the target, scroll, use a keyboard shortcut, or open the app by name instead of guessing a coordinate.
+- Act in small steps and verify from the next frame after each action (the engine gives you a fresh screen every round). If you clicked or opened the wrong thing, undo/close it and correct your course before continuing.
 - If a previous action produced SCREEN UNCHANGED, it did nothing: try a different spot or method instead of repeating it.
-- Stop with `done` as soon as the goal is visibly complete. Use `fail` if it is impossible.
+- Stop with `done` as soon as the goal is visibly complete, and make the summary say what you actually did (e.g. "Opened Safari and searched for red pandas"). Use `fail` if it is impossible.
 - Never type passwords or credentials yourself; ask the user instead with `say`.
 """
 
@@ -55,7 +133,8 @@ def describe_frames(frames: List[Frame]) -> str:
         )
     newest = frames[-1]
     return (
-        "Screen frames, oldest first (the last one is the current screen):\n"
+        "Screen frames, oldest first (the last one is the current screen); each has a "
+        "faint 0..1000 coordinate grid with 200/400/600/800 labels along the top and left edges:\n"
         + "\n".join(lines)
         + f"\nCurrent frame is #{newest.index}."
     )
@@ -137,10 +216,11 @@ def build_messages(
         text_parts.append(f"\n{screen_note}")
 
     content = [text_part("\n".join(text_parts))]
-    # Attach every frame, newest last. Detail stays "auto" so providers can
-    # trade cost for precision themselves.
+    # Attach every frame with a coordinate grid, newest last. Detail stays
+    # "auto" so providers can trade cost for precision themselves.
     for frame in frames:
-        content.append(image_part(frame.image, frame.mime))
+        annotated = annotate_for_model(frame)
+        content.append(image_part(annotated.image, annotated.mime))
     content.append(text_part(
         "Reply with commands only, one per line. "
         "Start with `done` if the goal is already complete."
