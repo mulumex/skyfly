@@ -25,6 +25,7 @@ from typing import Any, Dict
 KNOWN_KEYS = {
     "base_url", "model", "api_key", "text_eyes", "max_tokens", "extra_body",
     "mode", "mouse_speed", "interval", "max_steps", "speak", "max_width",
+    "provider", "reasoning_effort",
 }
 
 

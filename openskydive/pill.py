@@ -51,6 +51,7 @@ try:  # AppKit is available on macOS through pyobjc-framework-Quartz/Cocoa
     import objc  # type: ignore
     import AppKit  # type: ignore
     from AppKit import (  # type: ignore
+        NSAlert,
         NSApplication,
         NSApplicationActivationPolicyAccessory,
         NSBackingStoreBuffered,
@@ -67,6 +68,7 @@ try:  # AppKit is available on macOS through pyobjc-framework-Quartz/Cocoa
         NSStatusWindowLevel,
         NSTextField,
         NSTimer,
+        NSURL,
         NSView,
         NSWindow,
         NSWindowCollectionBehaviorCanJoinAllSpaces,
@@ -100,7 +102,9 @@ ENTRY_BG = "#0c1116"
 
 W = 400.0
 PILL_H = 66.0
-PANEL_H = 226.0
+PANEL_H = 250.0
+ENTRY_Y = 228.0
+CONNECT_Y = 196.0
 MARGIN = 18.0
 TOP = 40.0
 FULL_H = PILL_H + PANEL_H
@@ -254,7 +258,7 @@ if _HAS_APPKIT:
             top = PILL_H + 4
             self._pill_rect(2, top, W - 4, PANEL_H - 8, 16, BG_PANEL, LINE, 1.0)
 
-            lines = [ln for ln in app.log if ln.strip()][-8:]
+            lines = [ln for ln in app.log if ln.strip()][-7:]
             y = top + 14
             if not lines:
                 self._text("No events yet.", 18, y, 10, MUTED, mono=True)
@@ -263,16 +267,22 @@ if _HAS_APPKIT:
                 if line.startswith("You:"):
                     color = TEXT
                 elif ("blocked" in line or "denied" in line or "✗" in line
-                      or "error" in line.lower()):
+                      or "error" in line.lower() or "not connected" in line.lower()):
                     color = AMBER
                 elif line.startswith("Goal:") or line.startswith("goal:"):
                     color = ACCENT
                 self._text(_fit(line, 60), 18, y, 10, color, mono=True)
                 y += 16
 
-            self._text("⏎ send  ·  Esc hide  ·  click mode to cycle", 18, FULL_H - 26,
+            # provider / connection row
+            status, need_connect, connected = app.provider_status()
+            self._text(_fit(status, 44), 18, CONNECT_Y, 10,
+                       ACCENT if connected else AMBER, bold=False)
+            self._text("Connect", W - 48, CONNECT_Y, 10, ACCENT, bold=True, center=True)
+
+            self._text("⏎ send  ·  Esc hide  ·  mode chip cycles", 18, FULL_H - 26,
                        10, MUTED)
-            self._text("Send", W - 43, FULL_H - 48, 11, ACCENT, bold=True, center=True)
+            self._text("Send", W - 43, ENTRY_Y + 8, 11, ACCENT, bold=True, center=True)
             self._text("Quit", W - 30, FULL_H - 26, 10, RED, bold=True, center=True)
 
         # -- clicks -----------------------------------------------------------
@@ -369,7 +379,7 @@ class PillApp(NSObject):
         win.setContentView_(self._view)
 
         # native text field for typed requests (shown when expanded)
-        self._entry = NSTextField.alloc().initWithFrame_(NSMakeRect(16, FULL_H - 56, W - 100, 28))
+        self._entry = NSTextField.alloc().initWithFrame_(NSMakeRect(16, ENTRY_Y, W - 100, 28))
         self._entry.setEditable_(True)
         self._entry.setSelectable_(True)
         self._entry.setBezeled_(False)
@@ -401,7 +411,7 @@ class PillApp(NSObject):
             self._view.setFrame_(NSMakeRect(0, 0, W, h))
             if self._entry is not None:
                 if self.expanded:
-                    self._entry.setFrame_(NSMakeRect(16, FULL_H - 56, W - 100, 28))
+                    self._entry.setFrame_(NSMakeRect(16, ENTRY_Y, W - 100, 28))
                     self._entry.setHidden_(False)
                 else:
                     self._entry.setHidden_(True)
@@ -428,6 +438,124 @@ class PillApp(NSObject):
         if subtitle is not None:
             self.subtitle = subtitle
         self._redraw()
+
+    @objc.python_method
+    def provider_status(self):
+        """(text, needs_connect, connected) shown in the expanded panel."""
+        from . import opencode_go
+
+        if opencode_go.is_opencode_go(self.settings):
+            info = opencode_go.connection_info(self.settings)
+            model = str(info["model"])
+            short = "DeepSeek V4.1 Fast" if "deepseek-v4.1-flash-fast" in model else model
+            if info["connected"]:
+                src = str(info["source"]).split(" (")[0]
+                return f"{short} · {info['effort']} · via {src}", False, True
+            return "OpenCode Go · not connected — click Connect", True, False
+        return _fit(str(self.cfg.model), 36), False, True
+
+    @objc.python_method
+    def _set_eyes_from_settings(self, s) -> None:
+        if not s.get("text_eyes"):
+            self.eyes = None
+            return
+        try:
+            from .eyes import TextEyes, vision_available
+
+            if vision_available():
+                self.eyes = TextEyes()
+        except Exception:
+            self.eyes = None
+
+    @objc.python_method
+    def _apply_saved_config(self) -> None:
+        """Reload settings from disk and rebuild the model client in place."""
+        from .cli import _llm_config, _settings
+        from .llm import ChatClient
+
+        class _NoFlags:
+            pass
+
+        try:
+            s = _settings(_NoFlags())
+        except Exception as exc:
+            self._append_log(f"could not reload config: {exc}")
+            return
+        self.settings = s
+        self.max_steps = int(s.get("max_steps") or 25)
+        self.cfg = _llm_config(s)
+        self.client_factory = lambda: ChatClient(self.cfg)
+        self._set_eyes_from_settings(s)
+
+    @objc.python_method
+    def _open_connect_dialog(self) -> None:
+        """Connect OpenCode Go: paste an API key, use OpenCode sign-in, or open the console."""
+        from . import opencode_go
+        from .config import load_config, save_config
+
+        try:
+            NSApplication.sharedApplication().activateIgnoringOtherApps_(True)
+            self._window.makeKeyAndOrderFront_(None)
+        except Exception:
+            pass
+        alert = NSAlert.alloc().init()
+        alert.setMessageText_("Connect OpenCode Go")
+        alert.setInformativeText_(
+            "Paste an OpenCode Go API key below, or use the OpenCode app sign-in on this Mac. "
+            "Get a key at opencode.ai/console.")
+        field = NSTextField.alloc().initWithFrame_(NSMakeRect(0, 0, 340, 24))
+        field.setPlaceholderString_("OpenCode Go API key (optional)")
+        alert.setAccessoryView_(field)
+        alert.addButtonWithTitle_("Use OpenCode sign-in")   # 1000, default
+        alert.addButtonWithTitle_("Save key")               # 1001
+        alert.addButtonWithTitle_("Open console")           # 1002 (browser)
+        alert.addButtonWithTitle_("Cancel")                 # 1003
+        try:
+            response = alert.runModal()
+        except Exception as exc:
+            self._append_log(f"connect dialog failed: {exc}")
+            self._redraw()
+            return
+
+        if response == 1002:
+            try:
+                NSWorkspace.sharedWorkspace().openURL_(
+                    NSURL.URLWithString_(opencode_go.CONSOLE_URL))
+            except Exception:
+                pass
+            self._append_log("Opened opencode.ai/console in your browser — copy a key, then click Connect.")
+            self._redraw()
+            return
+        if response == 1001:
+            key = str(field.stringValue()).strip()
+            if not key:
+                self._append_log("No key entered — nothing changed.")
+                self._redraw()
+                return
+            existing = load_config()
+            existing.update(opencode_go.connect_config(api_key=key))
+            save_config(existing)
+            self._apply_saved_config()
+            self._append_log("Connected to OpenCode Go with your API key.")
+            self.speaker.say("Connected to OpenCode Go.")
+            self._redraw()
+            return
+        if response == 1000:
+            local = opencode_go.local_signin()
+            if local is None:
+                self._append_log("No OpenCode sign-in found on this Mac — paste an API key instead.")
+                self._redraw()
+                return
+            existing = load_config()
+            existing.update(opencode_go.connect_config(api_key=None))
+            existing.pop("api_key", None)
+            save_config(existing)
+            self._apply_saved_config()
+            who = local.get("email") or "your OpenCode account"
+            self._append_log(f"Connected to OpenCode Go via OpenCode sign-in ({who}).")
+            self.speaker.say("Connected to OpenCode Go.")
+            self._redraw()
+            return
 
     @objc.python_method
     def _prompt_accessibility(self) -> None:
@@ -462,6 +590,14 @@ class PillApp(NSObject):
         self._window.orderFrontRegardless()
         self._apply_geometry()
 
+        from . import opencode_go
+        go_not_connected = False
+        if opencode_go.is_opencode_go(self.settings):
+            info = opencode_go.connection_info(self.settings)
+            if not info["connected"]:
+                go_not_connected = True
+                self._append_log("OpenCode Go is not connected — click Connect to paste an API key or use the OpenCode sign-in.")
+
         if accessibility_permission() is False and self.mode in ("review", "auto"):
             self._append_log(
                 "Accessibility permission is off: I can open apps, but clicking and typing "
@@ -473,6 +609,8 @@ class PillApp(NSObject):
         if self._capture_error:
             self.subtitle = "Screen capture failed — check Screen Recording"
             self._append_log(self._capture_error)
+        elif go_not_connected:
+            self.subtitle = "Click Connect to link OpenCode Go"
         else:
             self.subtitle = f"Click ● and speak{note}"
         self._redraw()
@@ -500,8 +638,12 @@ class PillApp(NSObject):
             return
         if not self.expanded:
             return
+        # connect button (provider row)
+        if x >= W - 96 and CONNECT_Y - 8 <= y <= CONNECT_Y + 22:
+            self._open_connect_dialog()
+            return
         # send button
-        if 326 <= x <= W - 6 and FULL_H - 58 <= y <= FULL_H - 28:
+        if 326 <= x <= W - 6 and ENTRY_Y - 6 <= y <= ENTRY_Y + 34:
             self._submit_typed()
             return
         # quit
@@ -764,8 +906,15 @@ class PillApp(NSObject):
                 self.speaker.say("I reached the step limit.")
             else:
                 self.state = "error"
-                self.subtitle = _fit(summary or "Something went wrong.", 38)
-                self.speaker.say(summary or "Something went wrong.")
+                low = (summary or "").lower()
+                if "401" in low or "unauthorized" in low or "invalid api key" in low:
+                    self.subtitle = "Not connected — click Connect"
+                    self._append_log("not connected to OpenCode Go — click Connect in the panel")
+                    self.speaker.say("I'm not connected to OpenCode Go yet. "
+                                     "Open the panel and click Connect.")
+                else:
+                    self.subtitle = _fit(summary or "Something went wrong.", 38)
+                    self.speaker.say(summary or "Something went wrong.")
             extra = []
             if actions:
                 extra.append(f"{actions} action(s)")

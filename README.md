@@ -71,6 +71,46 @@ model, so unlabelled icons can't be located; keyboard shortcuts, `open_app`,
 full-pixel grounding — point `base_url` at any hosted or local VLM when you
 have one.
 
+## OpenCode Go (fast, vision-capable)
+
+For real speed, use **OpenCode Go** with `deepseek-v4.1-flash-fast`
+("DeepSeek V4.1 Flash 1214 Fast") at `reasoning_effort: "medium"` — a
+vision-capable model, so no OCR fallback is needed (one round takes ~1–2 s
+instead of tens of seconds on a local 1.7B model).
+
+```bash
+openskydive connect --sign-in     # reuse the OpenCode app sign-in on this Mac
+openskydive connect --api-key ... # or paste a key from opencode.ai/console
+openskydive connect               # saved key, else sign-in, else $OPENCODE_API_KEY
+openskydive doctor                # shows provider + connection source
+openskydive pill                  # now uses OpenCode Go
+```
+
+What `connect` saves to `~/.config/openskydive/config.json`:
+
+```json
+{ "provider": "opencode-go",
+  "base_url": "https://opencode.ai/inference/go/openai/v1",
+  "model": "deepseek-v4.1-flash-fast",
+  "reasoning_effort": "medium",
+  "text_eyes": false }
+```
+
+- **Sign-in reuse**: the OpenCode app stores its OAuth credential in
+  `~/.local/share/opencode/opencode.db`; OpenSkydive reads it (read-only) and
+  sends it as the bearer token together with `x-opencode-session` and its own
+  `User-Agent`, which is what Go expects from non-OpenCode clients. No API key
+  is stored in that case.
+- **API key**: stored as `api_key` in the config; it takes precedence over the
+  sign-in. `OPENCODE_API_KEY` works too.
+- **In the pill**: expand the panel (▾) — the provider row shows
+  `DeepSeek V4.1 Fast · medium · via OpenCode sign-in`, and **Connect** opens
+  a dialog where you can paste an API key, switch to the OpenCode sign-in, or
+  open `opencode.ai/console` in your browser to get a key. Changes apply
+  immediately to the next request.
+- Any other model from the Go lineup works with
+  `--model <id> --reasoning-effort low|medium|high`.
+
 `doctor` should report `screen rec.: granted`. For live control macOS also
 needs **Accessibility** for your terminal app (System Settings → Privacy &
 Security → Accessibility). Without it, clicks and keypresses are silently
@@ -236,18 +276,19 @@ back to the model, never guessed.
 | `openskydive/engine.py` | Observe → plan → act loop with interruption, annotation handling and optional OCR eyes |
 | `openskydive/eyes.py` | On-device macOS Vision OCR screen→text fallback for text-only models, cached per frame |
 | `openskydive/config.py` | Persisted `~/.config/openskydive/config.json` settings |
+| `openskydive/opencode_go.py` | OpenCode Go provider: API key / local OpenCode sign-in, required headers, session id, default model + reasoning effort |
 | `openskydive/server.py` | Loopback HTTP server, job runner, and single-page web UI (`serve`) |
 | `openskydive/pill.py` | Native AppKit floating pill: drawing, click hit-testing, text box, voice/job wiring (`pill`) |
 | `openskydive/speech_io.py` | Mic permission + AVAudioRecorder capture, on-device Speech transcription, interruptible in-process TTS |
 | `openskydive/narration.py` | Turns engine events into short spoken lines; mode cycling |
-| `openskydive/overlay.py` | Tkinter transparent overlay + recording `NullOverlay`; CLI (`setup`, `doctor`, `run`, `pill`, `serve`, `capture`, `demo`) |
+| `openskydive/overlay.py` | Tkinter transparent overlay + recording `NullOverlay`; CLI (`setup`, `connect`, `doctor`, `run`, `pill`, `serve`, `capture`, `demo`) |
 | `openskydive/voice.py` | Instant spoken commands, optional record/transcribe, `say` speech output |
 | `openskydive/transcript.py` | Markdown session transcripts |
 
 ## Testing
 
 ```bash
-pytest                       # 99 offline tests, no display/key/network needed
+pytest                       # 106 offline tests, no display/key/network needed
 openskydive demo             # scripted end-to-end run through the real engine
 ```
 

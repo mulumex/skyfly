@@ -31,6 +31,9 @@ class LLMConfig:
     # {"reasoning_budget": 0} for llama.cpp reasoning models so their thinking
     # stays in reasoning_content and never reaches the command parser.
     extra_body: dict = field(default_factory=dict)
+    # Extra HTTP headers (User-Agent, x-opencode-session, ...) for providers
+    # that ask clients to identify themselves.
+    headers: dict = field(default_factory=dict)
 
     @classmethod
     def from_env(cls) -> "LLMConfig":
@@ -84,7 +87,8 @@ class ChatClient:
         return self.config.base_url.rstrip("/") + "/chat/completions"
 
     def _headers(self) -> dict:
-        headers = {"Content-Type": "application/json"}
+        headers = {"Content-Type": "application/json", "Accept": "text/event-stream"}
+        headers.update(self.config.headers or {})
         key = self.config.resolve_key()
         if key:
             headers["Authorization"] = f"Bearer {key}"

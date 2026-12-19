@@ -131,12 +131,14 @@ def _tiny_jpeg_data_url() -> str:
     return "data:image/jpeg;base64," + base64.b64encode(raw).decode()
 
 
-def _probe_model(base_url: str, model: str, timeout: float = 60.0) -> dict:
+def _probe_model(base_url: str, model: str, timeout: float = 60.0,
+                 headers=None, extra_body=None) -> dict:
     """Ask the model three things: does it answer text, accept images, think?
 
     Returns {"reachable": bool, "vision": bool, "reasoning": bool, "error": str}.
     """
     url = base_url.rstrip("/") + "/chat/completions"
+    extra = dict(extra_body or {})
     result = {"reachable": False, "vision": False, "reasoning": False, "error": ""}
     text_payload = {
         "model": model,
@@ -144,9 +146,10 @@ def _probe_model(base_url: str, model: str, timeout: float = 60.0) -> dict:
         "max_tokens": 32,
         "temperature": 0,
         "stream": False,
+        **extra,
     }
     try:
-        status, body = _http_json(url, text_payload, timeout=timeout)
+        status, body = _http_json(url, text_payload, timeout=timeout, headers=headers)
         if status == 200 and body.get("choices"):
             result["reachable"] = True
             msg = body["choices"][0].get("message") or {}
@@ -177,9 +180,10 @@ def _probe_model(base_url: str, model: str, timeout: float = 60.0) -> dict:
         "max_tokens": 16,
         "temperature": 0,
         "stream": False,
+        **extra,
     }
     try:
-        status, _ = _http_json(url, vision_payload, timeout=timeout)
+        status, _ = _http_json(url, vision_payload, timeout=timeout, headers=headers)
         result["vision"] = status == 200
     except urllib.error.HTTPError as exc:
         try:
@@ -203,37 +207,69 @@ def _probe_model(base_url: str, model: str, timeout: float = 60.0) -> dict:
 # ---------------------------------------------------------------------------
 
 def _settings(args) -> dict:
+    from . import opencode_go
+
     file_cfg = load_config()
     env = os.environ
-    base_url = (
+    provider = (
+        getattr(args, "provider", None)
+        or env.get("OPENSKYDIVE_PROVIDER")
+        or file_cfg.get("provider")
+        or ""
+    )
+    wants_go = str(provider).lower() in ("opencode-go", "opencode_go", "opencode")
+    explicit_base = (
         getattr(args, "base_url", None)
         or env.get("OPENSKYDIVE_BASE_URL")
         or file_cfg.get("base_url")
-        or "https://api.openai.com/v1"
-    ).rstrip("/")
+    )
+    if wants_go and not explicit_base:
+        explicit_base = opencode_go.DEFAULT_BASE_URL
+    base_url = (explicit_base or "https://api.openai.com/v1").rstrip("/")
+    is_go = wants_go or opencode_go.is_opencode_go({"base_url": base_url})
+    if is_go:
+        provider = "opencode-go"
     model = (
         getattr(args, "model", None)
         or env.get("OPENSKYDIVE_MODEL")
         or file_cfg.get("model")
-        or "gpt-4o"
+        or (opencode_go.DEFAULT_MODEL if is_go else "gpt-4o")
     )
-    api_key = (
-        getattr(args, "api_key", None)
-        or env.get("OPENSKYDIVE_API_KEY")
-        or env.get("OPENAI_API_KEY")
-        or env.get("OPENROUTER_API_KEY")
-        or file_cfg.get("api_key")
-    )
+    if is_go:
+        # Only an explicit/saved key lives in settings. OPENCODE_API_KEY and
+        # the OpenCode app sign-in are resolved on demand by opencode_go.apply
+        # (so the connection source is reported accurately).
+        api_key = getattr(args, "api_key", None) or file_cfg.get("api_key") or None
+        effort = (
+            getattr(args, "reasoning_effort", None)
+            or env.get("OPENSKYDIVE_REASONING_EFFORT")
+            or file_cfg.get("reasoning_effort")
+            or opencode_go.DEFAULT_EFFORT
+        )
+    else:
+        api_key = (
+            getattr(args, "api_key", None)
+            or env.get("OPENSKYDIVE_API_KEY")
+            or env.get("OPENAI_API_KEY")
+            or env.get("OPENROUTER_API_KEY")
+            or file_cfg.get("api_key")
+        )
+        effort = getattr(args, "reasoning_effort", None) or file_cfg.get("reasoning_effort")
     if not api_key and any(h in base_url for h in ("localhost", "127.0.0.1")):
         api_key = "local"
     text_eyes = getattr(args, "text_eyes", None)
     if text_eyes is None:
         text_eyes = bool(file_cfg.get("text_eyes", False))
     extra_body = dict(file_cfg.get("extra_body") or {})
+    if is_go:
+        # OpenCode Go takes reasoning effort directly, not llama.cpp's budget.
+        extra_body.pop("reasoning_budget", None)
     return {
+        "provider": provider,
         "base_url": base_url,
         "model": model,
         "api_key": api_key,
+        "reasoning_effort": effort,
         "text_eyes": text_eyes,
         "max_tokens": getattr(args, "max_tokens", None) or file_cfg.get("max_tokens") or 1024,
         "extra_body": extra_body,
@@ -247,13 +283,24 @@ def _settings(args) -> dict:
 
 
 def _llm_config(settings: dict) -> LLMConfig:
-    return LLMConfig(
+    from . import opencode_go
+
+    cfg = LLMConfig(
         base_url=settings["base_url"],
         model=settings["model"],
         api_key=settings["api_key"],
         max_tokens=int(settings["max_tokens"]),
         extra_body=dict(settings["extra_body"]),
     )
+    return opencode_go.apply(cfg, settings)
+
+
+def _probe_headers(cfg: LLMConfig) -> dict:
+    headers = {"Content-Type": "application/json"}
+    headers.update(cfg.headers or {})
+    if cfg.api_key:
+        headers["Authorization"] = f"Bearer {cfg.api_key}"
+    return headers
 
 
 # ---------------------------------------------------------------------------
@@ -352,12 +399,19 @@ def cmd_doctor(args) -> int:
     acc = accessibility_permission()
     print(f"  accessib.:   {'granted' if acc else ('DENIED — grant in System Settings > Privacy & Security > Accessibility' if acc is False else 'unknown (install pyobjc-framework-Quartz to check)')}")
     key = s["api_key"]
-    masked = (key[:4] + "…" + key[-2:]) if key and len(key) > 6 and key != "local" else key
+    masked = (key[:4] + "…" + key[-2:]) if key and len(key) > 6 and key != "local" else (key or "(sign-in)" if s.get("provider") == "opencode-go" else key)
     print(f"  model:       {s['model']} @ {s['base_url']}  key={masked}")
+    if s.get("provider") == "opencode-go":
+        from . import opencode_go
+        info = opencode_go.connection_info(s)
+        print(f"  provider:    OpenCode Go — {'connected via ' + info['source'] if info['connected'] else 'NOT connected'}; "
+              f"reasoning={info['effort']}")
     print(f"  config:      {config_path()}" + ("" if os.path.exists(config_path()) else " (not created — run `openskydive setup`)"))
     if s["text_eyes"]:
         from .eyes import vision_available
         print(f"  eyes:        local OCR (text-eyes) {'available' if vision_available() else 'UNAVAILABLE — pip install pyobjc-framework-Vision'}")
+    else:
+        print("  eyes:        images sent to the model")
     if s["extra_body"]:
         print(f"  extra body:  {json.dumps(s['extra_body'])}")
     backend = make_backend()
@@ -376,8 +430,10 @@ def cmd_doctor(args) -> int:
         print(f"  capture:     FAILED — {exc}")
         return 1
     if not args.no_ping:
+        cfg = _llm_config(s)
         t0 = time.time()
-        probe = _probe_model(s["base_url"], s["model"])
+        probe = _probe_model(cfg.base_url, cfg.model, headers=_probe_headers(cfg),
+                             extra_body=cfg.extra_body)
         dt = time.time() - t0
         if probe["reachable"]:
             print(f"  model ping:  OK in {dt:.1f}s  (vision={'yes' if probe['vision'] else 'no'}"
@@ -385,6 +441,68 @@ def cmd_doctor(args) -> int:
         else:
             print(f"  model ping:  FAILED — {probe['error']}")
             return 1
+    return 0
+
+
+def cmd_connect(args) -> int:
+    """Connect OpenCode Go: paste an API key and/or use the OpenCode sign-in."""
+    from . import opencode_go
+
+    provider = (args.provider or "opencode-go").lower()
+    if provider not in ("opencode-go", "opencode_go", "opencode"):
+        print("connect currently supports: opencode-go", file=sys.stderr)
+        return 2
+    existing = load_config()
+    api_key = args.api_key
+    token = None
+    source = ""
+    if api_key:
+        token, source = api_key.strip(), "api key"
+    else:
+        # Prefer a previously saved key unless --sign-in was requested.
+        if not args.sign_in and existing.get("api_key"):
+            token, source = str(existing["api_key"]).strip(), "saved api key"
+        if not token:
+            token, source = opencode_go.resolve_token({"api_key": None})
+    if not token:
+        print(
+            "No OpenCode Go credentials found.\n"
+            "Either paste an API key from https://opencode.ai/console :\n"
+            "  openskydive connect --api-key <your key>\n"
+            "or sign in to the OpenCode app on this Mac and run `openskydive connect` again."
+        )
+        return 1
+    values = opencode_go.connect_config(api_key=api_key, model=args.model,
+                                        effort=args.reasoning_effort)
+    if not api_key:
+        # Using sign-in (or a previously saved key): do not pin a new key.
+        if args.sign_in or not existing.get("api_key"):
+            values.pop("api_key", None)
+    merged = dict(existing)
+    merged.update(values)
+    if args.sign_in:
+        merged.pop("api_key", None)
+    cfg = LLMConfig(base_url=merged["base_url"], model=merged["model"],
+                    api_key=token)
+    cfg = opencode_go.apply(cfg, merged)
+    t0 = time.time()
+    probe = _probe_model(cfg.base_url, cfg.model, headers=_probe_headers(cfg),
+                         extra_body=cfg.extra_body, timeout=60.0)
+    dt = time.time() - t0
+    if not probe["reachable"]:
+        print(f"OpenCode Go test failed: {probe['error']}")
+        return 1
+    path = save_config(merged)
+    who = f" ({source})" if source else ""
+    print(f"Connected to OpenCode Go{who}")
+    print(f"  model:      {cfg.model}  (reasoning={cfg.extra_body.get('reasoning_effort')})")
+    print(f"  vision:     {'yes' if probe['vision'] else 'no — will use local OCR eyes'}")
+    print(f"  ping:       OK in {dt:.2f}s")
+    if not probe["vision"]:
+        merged["text_eyes"] = True
+        path = save_config(merged)
+    print(f"  config:     {path}")
+    print(f"  browser:    {opencode_go.CONSOLE_URL}")
     return 0
 
 
@@ -637,8 +755,14 @@ def cmd_pill(args) -> int:
         print("note: Accessibility permission is DENIED — I'll show and speak what I would "
               "do, but macOS will ignore mouse/keyboard events until you grant it "
               "(System Settings > Privacy & Security > Accessibility).", file=sys.stderr)
+    conn = ""
+    if s.get("provider") == "opencode-go":
+        from . import opencode_go
+        info = opencode_go.connection_info(s)
+        conn = (f" | provider: OpenCode Go ({'connected via ' + info['source'] if info['connected'] else 'NOT connected'})"
+                f" reasoning={info['effort']}")
     print(f"OpenSkydive pill starting — model: {cfg.model} @ {cfg.base_url} | mode: {mode} | "
-          f"eyes: {'local OCR' if s['text_eyes'] else 'images'}", flush=True)
+          f"eyes: {'local OCR' if s['text_eyes'] else 'images'}{conn}", flush=True)
     try:
         run_pill(cfg, s, mode=mode, mute=args.mute)
     except Exception as exc:
@@ -656,6 +780,9 @@ def _add_model_flags(p, with_key=True):
     p.add_argument("--model", help="model name (overrides config)")
     if with_key:
         p.add_argument("--api-key", help="API key (overrides env/config)")
+    p.add_argument("--provider", help='provider id, e.g. "opencode-go"')
+    p.add_argument("--reasoning-effort", default=None,
+                   help='reasoning effort for providers that support it (e.g. low|medium|high)')
     p.add_argument("--max-width", type=int, default=None,
                    help=f"downscale captured frames to this width (default {DEFAULT_MAX_WIDTH})")
     p.add_argument("--max-tokens", type=int, default=None, help="planner reply token budget")
@@ -696,6 +823,16 @@ def build_parser() -> argparse.ArgumentParser:
     pl.add_argument("--mute", action="store_true", help="do not speak replies aloud")
     _add_model_flags(pl)
     pl.set_defaults(func=cmd_pill)
+
+    cn = sub.add_parser("connect", help="connect OpenCode Go (API key or the OpenCode app sign-in)")
+    cn.add_argument("--provider", default="opencode-go", help="provider (default opencode-go)")
+    cn.add_argument("--api-key", default=None,
+                    help="OpenCode Go API key from opencode.ai/console (omit to use the OpenCode app sign-in)")
+    cn.add_argument("--sign-in", action="store_true",
+                    help="force using the OpenCode app sign-in on this Mac (ignore a saved key)")
+    cn.add_argument("--model", default=None, help="model id (default deepseek-v4.1-flash-fast)")
+    cn.add_argument("--reasoning-effort", default=None, help="low | medium | high (default medium)")
+    cn.set_defaults(func=cmd_connect)
 
     sv = sub.add_parser("serve", help="run the local HTTP server + web UI (loopback only)")
     sv.add_argument("--host", default="127.0.0.1", help="bind address (loopback only)")
