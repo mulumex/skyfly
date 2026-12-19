@@ -858,6 +858,12 @@ class PillApp(NSObject):
             if phrase:
                 self.subtitle = _fit(phrase, 38)
                 self.speaker.say(phrase)
+            if ("Accessibility permission not granted" in raw
+                    and not getattr(self, "_prompted_accessibility_live", False)):
+                # First blocked action this session: show macOS's own prompt so
+                # the user can jump straight to the Accessibility toggle.
+                self._prompted_accessibility_live = True
+                self._prompt_accessibility()
             self._redraw()
         elif kind == "partial":
             if self.state == "transcribing":
