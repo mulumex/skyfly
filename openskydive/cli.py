@@ -627,6 +627,26 @@ def cmd_serve(args) -> int:
     return 0
 
 
+def cmd_pill(args) -> int:
+    from .pill import run_pill
+
+    s = _settings(args)
+    mode = args.mode or s["mode"] or "review"
+    cfg = _llm_config(s)
+    if accessibility_permission() is False and mode in ("review", "auto"):
+        print("note: Accessibility permission is DENIED — I'll show and speak what I would "
+              "do, but macOS will ignore mouse/keyboard events until you grant it "
+              "(System Settings > Privacy & Security > Accessibility).", file=sys.stderr)
+    print(f"OpenSkydive pill starting — model: {cfg.model} @ {cfg.base_url} | mode: {mode} | "
+          f"eyes: {'local OCR' if s['text_eyes'] else 'images'}", flush=True)
+    try:
+        run_pill(cfg, s, mode=mode, mute=args.mute)
+    except Exception as exc:
+        print(f"pill could not start: {exc}", file=sys.stderr)
+        return 1
+    return 0
+
+
 # ---------------------------------------------------------------------------
 # Parser
 # ---------------------------------------------------------------------------
@@ -669,6 +689,13 @@ def build_parser() -> argparse.ArgumentParser:
     dm.add_argument("--max-steps", type=int, default=10)
     dm.add_argument("--transcript-dir", default=None)
     dm.set_defaults(func=cmd_demo)
+
+    pl = sub.add_parser("pill", help="floating desktop pill: talk to it, it acts and speaks back")
+    pl.add_argument("--mode", choices=[m.value for m in Mode], default=None,
+                    help="starting mode (default: saved mode or review)")
+    pl.add_argument("--mute", action="store_true", help="do not speak replies aloud")
+    _add_model_flags(pl)
+    pl.set_defaults(func=cmd_pill)
 
     sv = sub.add_parser("serve", help="run the local HTTP server + web UI (loopback only)")
     sv.add_argument("--host", default="127.0.0.1", help="bind address (loopback only)")

@@ -228,6 +228,19 @@ class ExecutionResult:
     interrupted_by_user: bool = False
 
 
+# Commands that post synthetic input events (CGEvent) and therefore need
+# macOS Accessibility permission. `open_app` / `open_url` use LaunchServices
+# (`open`) and work without it.
+_NEEDS_ACCESSIBILITY = {
+    "click", "double_click", "move", "drag", "scroll", "type", "key",
+}
+_ACCESSIBILITY_HELP = (
+    "Accessibility permission not granted — macOS ignores synthetic clicks and "
+    "key presses until it is enabled in System Settings > Privacy & Security > "
+    "Accessibility"
+)
+
+
 class Executor:
     """Runs commands through the backend, honouring user interruption."""
 
@@ -236,6 +249,7 @@ class Executor:
         backend: Backend,
         geometry: Optional[DisplayGeometry] = None,
         mouse_speed: float = 1.0,
+        accessibility_check=None,
     ) -> None:
         self.backend = backend
         self.geometry = geometry
@@ -243,6 +257,15 @@ class Executor:
         self._last_known_mouse: tuple = backend.mouse_location()
         self._lock = threading.Lock()
         self._stop_requested = threading.Event()
+        if accessibility_check is not None:
+            self._accessibility_ok = accessibility_check
+        elif type(backend).__name__ == "QuartzBackend":
+            from .capture import accessibility_permission
+
+            self._accessibility_ok = lambda: accessibility_permission() is not False
+        else:
+            # Recording backends (tests, dry runs) never touch the real screen.
+            self._accessibility_ok = lambda: True
 
     # -- interruption -----------------------------------------------------
     def request_stop(self) -> None:
@@ -276,6 +299,10 @@ class Executor:
             return ExecutionResult(cmd, False, "stopped by user", interrupted_by_user=True)
         if interruptible and self.user_moved_mouse():
             return ExecutionResult(cmd, False, "user moved the mouse", interrupted_by_user=True)
+        if cmd.kind in _NEEDS_ACCESSIBILITY and not self._accessibility_ok():
+            # Fail honestly: posting events without Accessibility is a silent
+            # no-op in macOS, which would make the agent believe it acted.
+            return ExecutionResult(cmd, False, _ACCESSIBILITY_HELP)
 
         geo = self.geometry
         try:

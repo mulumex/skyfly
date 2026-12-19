@@ -113,10 +113,49 @@ export OPENSKYDIVE_MODEL=gpt-4o      # default gpt-4o
 Other commands:
 
 ```bash
+openskydive pill                     # floating desktop pill: talk, it acts and speaks back
 openskydive capture --out shot.jpg   # one frame to a file
 openskydive doctor                   # diagnostics
 openskydive run "scroll down" --voice --live   # needs ffmpeg + local Whisper
 ```
+
+### The desktop pill
+
+```bash
+openskydive pill          # floating widget, top-right; uses your saved local model
+openskydive pill --mute   # same, without spoken replies
+```
+
+A small always-on-top pill appears in the top-right corner (a native AppKit
+overlay window that floats above other apps, including a full-screen editor):
+
+- **Click the round button (●) and talk.** It shows "Listening…" with a
+  pulsing button, then displays your words as they are transcribed on-device
+  (Apple Speech framework; nothing leaves the machine). Click ■ to finish
+  early, or it stops after 8 s.
+- **It narrates and speaks every action** — "Clicking at 500, 400",
+  "Scrolling down", "Opening Safari" — using in-process speech synthesis. A
+  new phrase replaces the current one so it never lags behind.
+- **Click ■ while it works to stop.** You always win.
+- **Click the chevron (▾)** to expand a panel with the event log, a native
+  text box for typed requests (Enter sends) and **Quit**; press Esc to hide.
+- **Click the mode chip** (`review` by default) to cycle
+  `dry-run → review → auto → guide`.
+- Interruption, annotations, `say`, `SCREEN UNCHANGED` feedback and the
+  safety gate are the same engine as the CLI.
+
+Permissions for the pill:
+
+| Permission | Needed for | Notes |
+| --- | --- | --- |
+| Microphone | voice input | macOS prompts on first click; without it the panel opens for typing |
+| Speech Recognition | on-device transcription | macOS prompts on first use |
+| Accessibility | clicking, typing, scrolling | **without it the agent cannot act**; it says so instead of pretending. `open_app`/`open_url` still work (`open` uses LaunchServices). Grant it in System Settings → Privacy & Security → Accessibility for the app that launches the pill (your terminal / Python) |
+
+The pill is started from a terminal (or a launcher script) with
+`openskydive pill &`. If a background-launched process's window does not
+appear, the AppKit window joins all Spaces at status level so it shows over
+full-screen apps too.
 
 ### Local server + web UI
 
@@ -198,14 +237,17 @@ back to the model, never guessed.
 | `openskydive/eyes.py` | On-device macOS Vision OCR screen→text fallback for text-only models, cached per frame |
 | `openskydive/config.py` | Persisted `~/.config/openskydive/config.json` settings |
 | `openskydive/server.py` | Loopback HTTP server, job runner, and single-page web UI (`serve`) |
-| `openskydive/overlay.py` | Tkinter transparent overlay + recording `NullOverlay`; CLI (`setup`, `doctor`, `run`, `serve`, `capture`, `demo`) |
+| `openskydive/pill.py` | Native AppKit floating pill: drawing, click hit-testing, text box, voice/job wiring (`pill`) |
+| `openskydive/speech_io.py` | Mic permission + AVAudioRecorder capture, on-device Speech transcription, interruptible in-process TTS |
+| `openskydive/narration.py` | Turns engine events into short spoken lines; mode cycling |
+| `openskydive/overlay.py` | Tkinter transparent overlay + recording `NullOverlay`; CLI (`setup`, `doctor`, `run`, `pill`, `serve`, `capture`, `demo`) |
 | `openskydive/voice.py` | Instant spoken commands, optional record/transcribe, `say` speech output |
 | `openskydive/transcript.py` | Markdown session transcripts |
 
 ## Testing
 
 ```bash
-pytest                       # 85 offline tests, no display/key/network needed
+pytest                       # 99 offline tests, no display/key/network needed
 openskydive demo             # scripted end-to-end run through the real engine
 ```
 
@@ -215,7 +257,8 @@ risk classification and every mode, the engine (coordinates, streaming,
 gating, dry-run, guide annotations, fail/max-step, user interruption), prompt
 construction, SSE stream chunking and auth/headers, instant commands, the
 text-only OCR prompt path and eyes cache, config round-trip and precedence,
-and the CLI demo.
+event narration, the speaker queue/interruption, Accessibility gating, the
+local server endpoints, and the CLI demo.
 
 An end-to-end check against the real machine is also possible without an API
 key: point `--base-url` at a local server that returns canned SSE chunks. In

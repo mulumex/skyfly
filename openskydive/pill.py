@@ -1,0 +1,826 @@
+"""The desktop pill: a tiny always-on-top overlay, top-right of the screen.
+
+Start it with ``openskydive pill`` (or double-click the app bundle). Click the
+round button and talk:
+
+- While you speak it shows "Listening…" and pulses; click again to finish.
+- The words appear on the pill as they are transcribed (on-device).
+- The agent runs your request with the saved local model + OCR eyes.
+- Every action is shown on the pill and spoken aloud; a new action replaces
+  the current phrase so it never falls behind.
+- Click the button while it works to stop. Click the chevron to expand a log,
+  a mode cycler (dry-run / review / auto / guide) and a text box for typing
+  requests when the microphone is not available.
+
+The window is a native AppKit borderless window (via pyobjc) at status level,
+joining all Spaces and full-screen auxiliary, so it floats above other apps
+including a full-screen editor. It is drawn by hand with AppKit primitives
+and needs no UI framework.
+"""
+
+from __future__ import annotations
+
+import queue
+import threading
+import time
+from typing import Any, Dict, Optional
+
+from .capture import (
+    CaptureThread,
+    MacScreenCapture,
+    accessibility_permission,
+)
+from .engine import Engine
+from .executor import Executor, make_backend
+from .frames import DisplayGeometry, FrameBuffer
+from .llm import ChatClient, LLMConfig
+from .narration import humanize, mode_cycle, visible_in_log
+from .overlay import NullOverlay
+from .safety import Mode
+from .speech_io import (
+    MicRecorder,
+    Speaker,
+    delete_file,
+    request_mic_access,
+    request_speech_access,
+    speech_status,
+    transcribe_file,
+)
+
+try:  # AppKit is available on macOS through pyobjc-framework-Quartz/Cocoa
+    import objc  # type: ignore
+    import AppKit  # type: ignore
+    from AppKit import (  # type: ignore
+        NSApplication,
+        NSApplicationActivationPolicyAccessory,
+        NSBackingStoreBuffered,
+        NSBezierPath,
+        NSColor,
+        NSFont,
+        NSFontAttributeName,
+        NSForegroundColorAttributeName,
+        NSGraphicsContext,
+        NSMakeRect,
+        NSObject,
+        NSScreen,
+        NSScreenSaverWindowLevel,
+        NSStatusWindowLevel,
+        NSTextField,
+        NSTimer,
+        NSView,
+        NSWindow,
+        NSWindowCollectionBehaviorCanJoinAllSpaces,
+        NSWindowCollectionBehaviorFullScreenAuxiliary,
+        NSWindowCollectionBehaviorIgnoresCycle,
+        NSWindowCollectionBehaviorStationary,
+        NSWindowStyleMaskBorderless,
+        NSWorkspace,
+        NSWorkspaceDidActivateApplicationNotification,
+    )
+    from Foundation import NSString  # type: ignore
+
+    _HAS_APPKIT = True
+except Exception:  # pragma: no cover - only on non-macOS
+    AppKit = None  # type: ignore
+    _HAS_APPKIT = False
+
+
+# -- palette ----------------------------------------------------------------
+BG_PILL = "#13181e"
+BG_PANEL = "#0f1419"
+LINE = "#2a333d"
+TEXT = "#e8edf2"
+MUTED = "#8d99a7"
+ACCENT = "#7de2c3"
+AMBER = "#f2c14e"
+BLUE = "#6ab7ff"
+RED = "#f27c7c"
+VIOLET = "#b9a7ff"
+ENTRY_BG = "#0c1116"
+
+W = 400.0
+PILL_H = 66.0
+PANEL_H = 226.0
+MARGIN = 18.0
+TOP = 40.0
+FULL_H = PILL_H + PANEL_H
+
+MODE_COLORS = {"dry-run": MUTED, "review": ACCENT, "auto": AMBER, "guide": VIOLET}
+MODE_BLURB = {
+    "dry-run": "Dry run: I'll plan but not touch anything.",
+    "review": "Review mode: I'll act, and skip risky steps.",
+    "auto": "Auto mode: I'll do everything I can.",
+    "guide": "Guide mode: I'll point and explain, never act.",
+}
+
+
+def _fit(text: str, limit: int) -> str:
+    text = " ".join(str(text).split())
+    return text if len(text) <= limit else text[: limit - 1] + "…"
+
+
+def _color(hex_color: str, alpha: float = 1.0):
+    h = hex_color.lstrip("#")
+    r, g, b = (int(h[i:i + 2], 16) / 255.0 for i in (0, 2, 4))
+    return NSColor.colorWithCalibratedRed_green_blue_alpha_(r, g, b, alpha)
+
+
+def _font(size: float, bold: bool = False, mono: bool = False):
+    if mono:
+        f = NSFont.fontWithName_size_("Menlo", size)
+        if f is not None:
+            return f
+        return NSFont.userFixedPitchFontOfSize_(size)
+    return NSFont.boldSystemFontOfSize_(size) if bold else NSFont.systemFontOfSize_(size)
+
+
+if _HAS_APPKIT:
+
+    class PillWindow(NSWindow):
+        """Borderless windows refuse key status by default; the text box needs it."""
+
+        def canBecomeKeyWindow(self) -> bool:
+            return True
+
+        def canBecomeMainWindow(self) -> bool:
+            return True
+
+    class PillView(NSView):
+        """Custom drawing + click hit-testing for pill and panel."""
+
+        def initWithFrame_(self, frame):
+            self = objc.super(PillView, self).initWithFrame_(frame)
+            if self is None:
+                return None
+            self.app = None
+            return self
+
+        def isFlipped(self) -> bool:
+            return True
+
+        def acceptsFirstMouse_(self, event) -> bool:
+            return True
+
+        def acceptsFirstResponder(self) -> bool:
+            return True
+
+        # -- drawing helpers ------------------------------------------------
+        @objc.python_method
+        def _text(self, text, x, y, size, color, bold=False, mono=False, center=False):
+            attrs = {
+                NSFontAttributeName: _font(size, bold=bold, mono=mono),
+                NSForegroundColorAttributeName: _color(color),
+            }
+            s = NSString.stringWithString_(str(text))
+            if center:
+                sz = s.sizeWithAttributes_(attrs)
+                x = x - sz.width / 2.0
+            s.drawAtPoint_withAttributes_((x, y), attrs)
+
+        @objc.python_method
+        def _pill_rect(self, x, y, w, h, r, fill, stroke=None, width=1.0):
+            path = NSBezierPath.bezierPathWithRoundedRect_xRadius_yRadius_(
+                NSMakeRect(x, y, w, h), r, r)
+            _color(fill).setFill()
+            path.fill()
+            if stroke:
+                _color(stroke).setStroke()
+                path.setLineWidth_(width)
+                path.stroke()
+
+        @objc.python_method
+        def _oval(self, x, y, w, h, fill, stroke=None, width=1.0):
+            path = NSBezierPath.bezierPathWithOvalInRect_(NSMakeRect(x, y, w, h))
+            _color(fill).setFill()
+            path.fill()
+            if stroke:
+                _color(stroke).setStroke()
+                path.setLineWidth_(width)
+                path.stroke()
+
+        # -- drawRect ---------------------------------------------------------
+        def drawRect_(self, rect):
+            app = self.app
+            if app is None:
+                return
+            state = app.state
+            pulse = app.pulse_phase % 2 == 0
+
+            # pill body
+            self._pill_rect(2, 2, W - 4, PILL_H - 4, 31, BG_PILL, LINE, 1.0)
+
+            # mic / stop button
+            if state in ("idle", "done", "error"):
+                fill, outline, glyph, gfill = "#1a232d", "#34434f", "●", ACCENT
+            elif state in ("starting", "listening"):
+                fill = "#3a2f16" if pulse else "#2c2412"
+                outline, glyph, gfill = AMBER, "■", AMBER
+            elif state == "transcribing":
+                fill, outline, glyph, gfill = "#1d2a38", BLUE, "…", BLUE
+            else:  # working
+                fill = "#173048" if pulse else "#122638"
+                outline, glyph, gfill = BLUE, "■", BLUE
+            self._oval(17, 14, 38, 38, fill, outline, 1.4)
+            self._text(glyph, 36, 22, 14, gfill, bold=True, center=True)
+
+            # title + subtitle
+            titles = {
+                "idle": "OpenSkydive",
+                "starting": "Listening…",
+                "listening": "Listening…",
+                "transcribing": "Transcribing…",
+                "working": "Working…",
+                "done": "Done",
+                "error": "Hmm…",
+            }
+            self._text(titles.get(state, "OpenSkydive"), 66, 13, 13, TEXT, bold=True)
+            sub = app.subtitle
+            if state == "listening":
+                sub = "Speak now — click ■ when done"
+            self._text(_fit(sub, 38), 66, 35, 11, MUTED)
+
+            # mode chip
+            mcolor = MODE_COLORS.get(app.mode, MUTED)
+            self._pill_rect(286, 19, 56, 28, 14, "#0f141a", LINE, 1.0)
+            self._text(app.mode, 314, 27, 10, mcolor, bold=True, center=True)
+
+            # expand chevron
+            self._text("▴" if app.expanded else "▾", 371, 23, 15, MUTED, center=True)
+
+            if not app.expanded:
+                return
+
+            # -- expanded panel ---------------------------------------------
+            top = PILL_H + 4
+            self._pill_rect(2, top, W - 4, PANEL_H - 8, 16, BG_PANEL, LINE, 1.0)
+
+            lines = [ln for ln in app.log if ln.strip()][-8:]
+            y = top + 14
+            if not lines:
+                self._text("No events yet.", 18, y, 10, MUTED, mono=True)
+            for line in lines:
+                color = MUTED
+                if line.startswith("You:"):
+                    color = TEXT
+                elif ("blocked" in line or "denied" in line or "✗" in line
+                      or "error" in line.lower()):
+                    color = AMBER
+                elif line.startswith("Goal:") or line.startswith("goal:"):
+                    color = ACCENT
+                self._text(_fit(line, 60), 18, y, 10, color, mono=True)
+                y += 16
+
+            self._text("⏎ send  ·  Esc hide  ·  click mode to cycle", 18, FULL_H - 26,
+                       10, MUTED)
+            self._text("Send", W - 43, FULL_H - 48, 11, ACCENT, bold=True, center=True)
+            self._text("Quit", W - 30, FULL_H - 26, 10, RED, bold=True, center=True)
+
+        # -- clicks -----------------------------------------------------------
+        def mouseDown_(self, event):
+            app = self.app
+            if app is None:
+                return
+            loc = event.locationInWindow()
+            h = self.bounds().size.height
+            x, y = float(loc.x), float(h - loc.y)
+            app.handle_click(x, y)
+
+        def keyDown_(self, event):
+            app = self.app
+            if app is None:
+                return
+            if event.keyCode() == 53:  # Escape
+                if app.expanded:
+                    app._set_expanded(False)
+                return
+            objc.super(PillView, self).keyDown_(event)
+
+
+class PillApp(NSObject):
+    """Controller: owns the window, capture feed, voice I/O and job worker."""
+
+    @objc.python_method
+    def configure(self, llm_config, settings, mode="review", mute=False, source=None,
+                  backend_factory=make_backend, client_factory=None, eyes=None,
+                  capture_interval=0.5):
+        if not _HAS_APPKIT:
+            raise RuntimeError("the pill needs pyobjc AppKit (macOS): pip install pyobjc-framework-Quartz")
+
+        self.cfg = llm_config
+        self.settings = settings
+        self.mode = mode if mode in MODE_COLORS else "review"
+        self.max_steps = int(settings.get("max_steps") or 25)
+        self.capture_interval = capture_interval
+        self.backend_factory = backend_factory
+        self.client_factory = client_factory or (lambda: ChatClient(self.cfg))
+        self.eyes = eyes
+        self.source = source or MacScreenCapture(max_width=int(settings.get("max_width") or 1280))
+        self.buffer = FrameBuffer()
+        self.q: "queue.Queue[tuple]" = queue.Queue()
+        self.speaker = Speaker(enabled=not mute)
+
+        self.state = "idle"
+        self.subtitle = ""
+        self.log: list = []
+        self.expanded = False
+        self.pulse_phase = 0
+        self._executor: Optional[Executor] = None
+        self._recorder: Optional[MicRecorder] = None
+        self._auto_stop_at = 0.0
+        self._capture_error = ""
+        self._capture_thread: Optional[CaptureThread] = None
+        self._quitting = False
+        self._entry = None
+        self._window = None
+        self._view = None
+
+        # -- app + window ----------------------------------------------------
+        nsapp = NSApplication.sharedApplication()
+        nsapp.setActivationPolicy_(NSApplicationActivationPolicyAccessory)
+
+        screen = NSScreen.mainScreen().frame()
+        screen_w, screen_h = float(screen.size.width), float(screen.size.height)
+        self.x = max(0.0, screen_w - W - MARGIN)
+        self.y = TOP  # points from the top of the screen
+        self._screen_h = screen_h
+
+        self._window = PillWindow.alloc().initWithContentRect_styleMask_backing_defer_(
+            self._frame_for(PILL_H), NSWindowStyleMaskBorderless, NSBackingStoreBuffered, False)
+        win = self._window
+        win.setLevel_(NSStatusWindowLevel)
+        behavior = (
+            NSWindowCollectionBehaviorCanJoinAllSpaces
+            | NSWindowCollectionBehaviorStationary
+            | NSWindowCollectionBehaviorFullScreenAuxiliary
+            | NSWindowCollectionBehaviorIgnoresCycle
+        )
+        win.setCollectionBehavior_(behavior)
+        win.setOpaque_(False)
+        win.setBackgroundColor_(NSColor.clearColor())
+        win.setHasShadow_(True)
+        win.setReleasedWhenClosed_(False)
+        win.setHidesOnDeactivate_(False)
+        win.setCanHide_(False)
+        win.setIgnoresMouseEvents_(False)
+        win.setMovableByWindowBackground_(False)
+
+        self._view = PillView.alloc().initWithFrame_(NSMakeRect(0, 0, W, PILL_H))
+        self._view.app = self
+        win.setContentView_(self._view)
+
+        # native text field for typed requests (shown when expanded)
+        self._entry = NSTextField.alloc().initWithFrame_(NSMakeRect(16, FULL_H - 56, W - 100, 28))
+        self._entry.setEditable_(True)
+        self._entry.setSelectable_(True)
+        self._entry.setBezeled_(False)
+        self._entry.setDrawsBackground_(True)
+        self._entry.setBackgroundColor_(_color(ENTRY_BG))
+        self._entry.setTextColor_(_color(TEXT))
+        self._entry.setFont_(_font(12.5))
+        self._entry.setFocusRingType_(1)  # none
+        self._entry.setPlaceholderString_("Type a goal and press return")
+        self._entry.setTarget_(self)
+        self._entry.setAction_("submitTyped:")
+        self._view.addSubview_(self._entry)
+        self._entry.setHidden_(True)
+
+        # -- capture feed ----------------------------------------------------
+        self._start_capture()
+        return self
+
+    # ------------------------------------------------------------------ helpers
+    @objc.python_method
+    def _frame_for(self, height: float):
+        return NSMakeRect(self.x, self._screen_h - self.y - height, W, height)
+
+    @objc.python_method
+    def _apply_geometry(self) -> None:
+        h = FULL_H if self.expanded else PILL_H
+        if self._window is not None:
+            self._window.setFrame_display_(self._frame_for(h), True)
+            self._view.setFrame_(NSMakeRect(0, 0, W, h))
+            if self._entry is not None:
+                if self.expanded:
+                    self._entry.setFrame_(NSMakeRect(16, FULL_H - 56, W - 100, 28))
+                    self._entry.setHidden_(False)
+                else:
+                    self._entry.setHidden_(True)
+                    try:
+                        self._window.makeFirstResponder_(None)
+                    except Exception:
+                        pass
+            self._view.setNeedsDisplay_(True)
+
+    @objc.python_method
+    def _redraw(self) -> None:
+        if self._view is not None:
+            self._view.setNeedsDisplay_(True)
+
+    @objc.python_method
+    def _append_log(self, text: str) -> None:
+        self.log.append(text)
+        if len(self.log) > 80:
+            self.log = self.log[-80:]
+
+    @objc.python_method
+    def _set_state(self, state: str, subtitle: Optional[str] = None) -> None:
+        self.state = state
+        if subtitle is not None:
+            self.subtitle = subtitle
+        self._redraw()
+
+    @objc.python_method
+    def _prompt_accessibility(self) -> None:
+        """Ask macOS to show its "grant Accessibility" prompt (once)."""
+        try:
+            from ApplicationServices import (  # type: ignore
+                AXIsProcessTrustedWithOptions,
+                kAXTrustedCheckOptionPrompt,
+            )
+
+            AXIsProcessTrustedWithOptions({kAXTrustedCheckOptionPrompt: True})
+        except Exception:
+            pass
+
+    @objc.python_method
+    def _start_capture(self) -> None:
+        try:
+            first = self.source.capture()
+            self.buffer.push(first)
+        except Exception as exc:
+            self._capture_error = str(exc)
+            return
+        self._capture_thread = CaptureThread(
+            self.source, self.buffer, interval=self.capture_interval,
+            on_error=lambda e: self.q.put(("capture_error", str(e))),
+        )
+        self._capture_thread.start()
+
+    # ------------------------------------------------------------------- start
+    def start_(self, timer) -> None:
+        # show without stealing focus from the app the user is in
+        self._window.orderFrontRegardless()
+        self._apply_geometry()
+
+        if accessibility_permission() is False and self.mode in ("review", "auto"):
+            self._append_log(
+                "Accessibility permission is off: I can open apps, but clicking and typing "
+                "need Settings > Privacy & Security > Accessibility.")
+            note = "  ·  accessibility off"
+            self._prompt_accessibility()
+        else:
+            note = ""
+        if self._capture_error:
+            self.subtitle = "Screen capture failed — check Screen Recording"
+            self._append_log(self._capture_error)
+        else:
+            self.subtitle = f"Click ● and speak{note}"
+        self._redraw()
+        self.speaker.say("OpenSkydive ready.")
+
+        NSTimer.scheduledTimerWithTimeInterval_target_selector_userInfo_repeats_(
+            0.06, self, b"pumpQueue:", None, True)
+        NSTimer.scheduledTimerWithTimeInterval_target_selector_userInfo_repeats_(
+            0.42, self, b"tick:", None, True)
+
+    # --------------------------------------------------------------- UI events
+    @objc.python_method
+    def handle_click(self, x: float, y: float) -> None:
+        # mic / stop button
+        if 8 <= x <= 64 and 6 <= y <= 60:
+            self._on_mic()
+            return
+        # mode chip
+        if 282 <= x <= 346 and 14 <= y <= 52:
+            self._on_mode()
+            return
+        # expand chevron
+        if 348 <= x <= 396 and 6 <= y <= 60:
+            self._set_expanded(not self.expanded)
+            return
+        if not self.expanded:
+            return
+        # send button
+        if 326 <= x <= W - 6 and FULL_H - 58 <= y <= FULL_H - 28:
+            self._submit_typed()
+            return
+        # quit
+        if x >= W - 64 and y >= FULL_H - 36:
+            self.quit_(None)
+            return
+        # click on log area gives keyboard focus to the entry
+        if y >= PILL_H + 4:
+            self._focus_entry()
+
+    @objc.python_method
+    def _focus_entry(self) -> None:
+        try:
+            NSApplication.sharedApplication().activateIgnoringOtherApps_(True)
+            self._window.makeKeyAndOrderFront_(None)
+            self._window.makeFirstResponder_(self._entry)
+        except Exception:
+            pass
+
+    @objc.python_method
+    def _set_expanded(self, value: bool) -> None:
+        self.expanded = bool(value)
+        self._apply_geometry()
+        if self.expanded:
+            self._focus_entry()
+        self._redraw()
+
+    @objc.python_method
+    def _on_mode(self) -> None:
+        if self.state == "working":
+            return
+        self.mode = mode_cycle(self.mode)
+        self._append_log(f"Mode: {self.mode}")
+        note = ""
+        if self.mode == "auto" and accessibility_permission() is False:
+            note = " (accessibility still denied)"
+        self.subtitle = f"Mode: {self.mode}{note}"
+        self.speaker.say(MODE_BLURB[self.mode])
+        self._redraw()
+
+    def submitTyped_(self, sender) -> None:
+        self._submit_typed()
+
+    @objc.python_method
+    def _submit_typed(self) -> None:
+        if self._entry is None:
+            return
+        text = str(self._entry.stringValue()).strip()
+        if not text:
+            return
+        self._entry.setStringValue_("")
+        if self.state == "working":
+            self._append_log("Still working — click ■ to stop first.")
+            self._redraw()
+            return
+        self._append_log(f"You: {text}")
+        self._start_job(text)
+
+    @objc.python_method
+    def _on_mic(self) -> None:
+        if self.state in ("idle", "done", "error"):
+            self._begin_listen()
+        elif self.state == "listening":
+            self._end_listen()
+        elif self.state == "working":
+            self._stop_job()
+
+    # ---------------------------------------------------------------- listening
+    @objc.python_method
+    def _begin_listen(self) -> None:
+        if self.state in ("starting", "listening", "transcribing", "working"):
+            return
+        self.speaker.stop()
+        self._set_state("starting", "Checking microphone…")
+        threading.Thread(target=self._prepare_mic, daemon=True,
+                         name="openskydive-mic-prep").start()
+
+    @objc.python_method
+    def _prepare_mic(self) -> None:
+        try:
+            if not request_mic_access(timeout=45.0):
+                self.q.put(("mic_denied", "Microphone permission not granted. Allow it in "
+                            "System Settings > Privacy & Security > Microphone, or type below."))
+                return
+            if speech_status() != 3 and not request_speech_access(timeout=25.0):
+                self.q.put(("mic_denied", "Speech Recognition permission not granted. Allow it "
+                            "in System Settings > Privacy & Security > Speech Recognition, or type below."))
+                return
+            recorder = MicRecorder()
+            recorder.start()
+            self._recorder = recorder
+            self.q.put(("mic_started",))
+        except Exception as exc:
+            self.q.put(("mic_error", str(exc)))
+
+    @objc.python_method
+    def _handle_mic_started(self) -> None:
+        if self.state != "starting":
+            return
+        self.state = "listening"
+        self.subtitle = "Speak now — click ■ when done"
+        self._auto_stop_at = time.time() + 8.0
+        self._redraw()
+
+    @objc.python_method
+    def _end_listen(self) -> None:
+        if self.state != "listening":
+            return
+        self._auto_stop_at = 0.0
+        recorder, self._recorder = self._recorder, None
+        self.state = "transcribing"
+        self.subtitle = "Transcribing…"
+        self._redraw()
+        threading.Thread(target=self._finish_recording, args=(recorder,), daemon=True,
+                         name="openskydive-transcribe").start()
+
+    @objc.python_method
+    def _finish_recording(self, recorder: Optional[MicRecorder]) -> None:
+        path = None
+        try:
+            path = recorder.stop() if recorder is not None else None
+            if not path:
+                self.q.put(("transcript", ""))
+                return
+            text = transcribe_file(
+                path, on_partial=lambda t: self.q.put(("partial", t)), timeout=25.0)
+            self.q.put(("transcript", text))
+        except Exception as exc:
+            print(f"[pill] transcription error: {exc}", flush=True)
+            self.q.put(("transcript_failed",))
+        finally:
+            delete_file(path)
+
+    @objc.python_method
+    def _handle_transcript(self, text: str) -> None:
+        text = (text or "").strip()
+        if not text:
+            self._set_state("idle", "Didn't catch that — click ● and try again")
+            self.speaker.say("I didn't catch that. Try again.")
+            return
+        self._append_log(f"You: {text}")
+        self._start_job(text)
+
+    # -------------------------------------------------------------------- jobs
+    @objc.python_method
+    def _start_job(self, goal: str) -> None:
+        if self.state == "working":
+            return
+        self.state = "working"
+        self.subtitle = _fit(goal, 38)
+        self._redraw()
+        mode = self.mode
+        threading.Thread(target=self._run_job, args=(goal, mode), daemon=True,
+                         name="openskydive-pill-job").start()
+
+    @objc.python_method
+    def _run_job(self, goal: str, mode: str) -> None:
+        try:
+            latest = self.buffer.latest
+            if latest is None:
+                self.q.put(("finished", "error",
+                            "No screen frames — check Screen Recording permission"))
+                return
+            geo = DisplayGeometry(latest.width, latest.height,
+                                  float(latest.width), float(latest.height))
+            executor = Executor(self.backend_factory(), geometry=geo)
+            self._executor = executor
+            engine = Engine(
+                self.client_factory(), self.buffer, executor,
+                mode=Mode(mode), approver=None, overlay=NullOverlay(),
+                on_event=lambda t: self.q.put(("event", t)),
+                max_rounds=self.max_steps, settle_seconds=0.4, eyes=self.eyes,
+            )
+            outcome = engine.run_goal(goal)
+            self.q.put(("finished", outcome.status, outcome.summary,
+                        outcome.rounds, outcome.actions))
+        except Exception as exc:
+            self.q.put(("finished", "error", f"planner error: {exc}", 0, 0))
+        finally:
+            self._executor = None
+
+    @objc.python_method
+    def _stop_job(self) -> None:
+        executor = self._executor
+        if executor is not None:
+            executor.request_stop()
+            self.subtitle = "Stopping…"
+            self._redraw()
+
+    # --------------------------------------------------------------- timers/queue
+    def pumpQueue_(self, timer) -> None:
+        if self._quitting:
+            return
+        try:
+            while True:
+                self._handle_message(self.q.get_nowait())
+        except queue.Empty:
+            pass
+        # auto-stop the recording after 8 seconds
+        if self.state == "listening" and self._auto_stop_at and time.time() >= self._auto_stop_at:
+            self._end_listen()
+
+    @objc.python_method
+    def _handle_message(self, msg: tuple) -> None:
+        kind = msg[0]
+        if kind == "event":
+            raw = msg[1]
+            phrase = humanize(raw)
+            print(f"[pill] {phrase or raw.strip()}", flush=True)
+            if visible_in_log(raw):
+                self._append_log(phrase or raw.strip())
+            if phrase:
+                self.subtitle = _fit(phrase, 38)
+                self.speaker.say(phrase)
+            self._redraw()
+        elif kind == "partial":
+            if self.state == "transcribing":
+                self.subtitle = _fit(msg[1], 38)
+                self._redraw()
+        elif kind == "transcript":
+            self._handle_transcript(msg[1])
+        elif kind == "transcript_failed":
+            self._set_state("idle", "Didn't catch that — try again or type below")
+            self._append_log("voice: didn't catch that — try again or type below")
+            self.speaker.say("I didn't catch that. Try again, or type below.")
+        elif kind == "mic_started":
+            self._handle_mic_started()
+        elif kind == "mic_denied":
+            self._set_state("idle", "Mic unavailable — type below")
+            self._append_log(msg[1])
+            if not self.expanded:
+                self._set_expanded(True)
+            self.speaker.say("I can't use the microphone yet. Type your request below.")
+        elif kind == "mic_error":
+            self._set_state("idle", "Voice unavailable — type below")
+            self._append_log(f"voice: {msg[1]}")
+            if not self.expanded:
+                self._set_expanded(True)
+        elif kind == "capture_error":
+            self._capture_error = msg[1]
+            self._append_log(f"capture error: {msg[1]}")
+            self._redraw()
+        elif kind == "finished":
+            status, summary = msg[1], msg[2] or ""
+            rounds = msg[3] if len(msg) > 3 else 0
+            actions = msg[4] if len(msg) > 4 else 0
+            if status == "done":
+                self.state = "done"
+                self.subtitle = summary or "Done."
+            elif status == "failed":
+                self.state = "error"
+                self.subtitle = summary or "I couldn't do that."
+            elif status == "stopped":
+                self.state = "idle"
+                self.subtitle = "Stopped."
+                self.speaker.say("Stopped.")
+            elif status == "max_steps":
+                self.state = "error"
+                self.subtitle = "Step limit reached."
+                self.speaker.say("I reached the step limit.")
+            else:
+                self.state = "error"
+                self.subtitle = _fit(summary or "Something went wrong.", 38)
+                self.speaker.say(summary or "Something went wrong.")
+            extra = []
+            if actions:
+                extra.append(f"{actions} action(s)")
+            if rounds:
+                extra.append(f"{rounds} round(s)")
+            self._append_log(f"[{status}{', ' + ', '.join(extra) if extra else ''}]")
+            self._redraw()
+
+    def tick_(self, timer) -> None:
+        if self._quitting:
+            return
+        self.pulse_phase += 1
+        if self.state in ("starting", "listening", "transcribing", "working"):
+            self._redraw()
+
+    # --------------------------------------------------------------------- quit
+    def quit_(self, sender) -> None:
+        if self._quitting:
+            return
+        self._quitting = True
+        try:
+            self._stop_job()
+        except Exception:
+            pass
+        try:
+            if self._recorder is not None:
+                path = self._recorder.stop()
+                delete_file(path)
+        except Exception:
+            pass
+        try:
+            self.speaker.close()
+        except Exception:
+            pass
+        if self._capture_thread is not None:
+            self._capture_thread.stop()
+        try:
+            NSApplication.sharedApplication().terminate_(None)
+        except Exception:
+            pass
+
+    @objc.python_method
+    def run(self) -> None:
+        NSTimer.scheduledTimerWithTimeInterval_target_selector_userInfo_repeats_(
+            0.05, self, b"start:", None, False)
+        NSApplication.sharedApplication().run()
+
+
+def run_pill(llm_config: LLMConfig, settings: Dict[str, Any], mode: str = "review",
+             mute: bool = False, eyes=None, backend_factory=make_backend) -> None:
+    from .eyes import TextEyes, vision_available
+
+    if eyes is None and settings.get("text_eyes") and vision_available():
+        eyes = TextEyes()
+    app = PillApp.alloc().init()
+    app.configure(llm_config, settings, mode=mode, mute=mute, eyes=eyes,
+                  backend_factory=backend_factory, capture_interval=0.5)
+    app.run()

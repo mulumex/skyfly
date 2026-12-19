@@ -24,6 +24,12 @@ classifiers = [
 [project.optional-dependencies]
 macos = ["pyobjc-framework-Quartz>=9.0; sys_platform == 'darwin'"]
 text-eyes = ["pyobjc-framework-Vision>=9.0; sys_platform == 'darwin'"]
+pill = [
+    "pyobjc-framework-Quartz>=9.0; sys_platform == 'darwin'",
+    "pyobjc-framework-Vision>=9.0; sys_platform == 'darwin'",
+    "pyobjc-framework-AVFoundation>=9.0; sys_platform == 'darwin'",
+    "pyobjc-framework-Speech>=9.0; sys_platform == 'darwin'",
+]
 test = ["pytest>=7", "pillow>=9"]
 
 [project.scripts]
