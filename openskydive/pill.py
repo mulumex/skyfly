@@ -34,7 +34,7 @@ from .engine import Engine
 from .executor import Executor, make_backend
 from .frames import DisplayGeometry, FrameBuffer
 from .llm import ChatClient, LLMConfig
-from .narration import humanize, mode_cycle, visible_in_log
+from .narration import humanize, mode_cycle, should_speak, visible_in_log
 from .overlay import NullOverlay
 from .safety import Mode
 from .speech_io import (
@@ -61,7 +61,9 @@ try:  # AppKit is available on macOS through pyobjc-framework-Quartz/Cocoa
         NSFontAttributeName,
         NSForegroundColorAttributeName,
         NSGraphicsContext,
+        NSMakePoint,
         NSMakeRect,
+        NSEvent,
         NSObject,
         NSScreen,
         NSScreenSaverWindowLevel,
@@ -100,21 +102,21 @@ RED = "#f27c7c"
 VIOLET = "#b9a7ff"
 ENTRY_BG = "#0c1116"
 
-W = 400.0
-PILL_H = 66.0
-PANEL_H = 250.0
-ENTRY_Y = 228.0
-CONNECT_Y = 196.0
+W = 300.0
+PILL_H = 46.0
+PANEL_H = 238.0
+ENTRY_Y = 196.0
+CONNECT_Y = 172.0
 MARGIN = 18.0
 TOP = 40.0
 FULL_H = PILL_H + PANEL_H
 
 MODE_COLORS = {"dry-run": MUTED, "review": ACCENT, "auto": AMBER, "guide": VIOLET}
 MODE_BLURB = {
-    "dry-run": "Dry run: I'll plan but not touch anything.",
-    "review": "Review mode: I'll act, and skip risky steps.",
-    "auto": "Auto mode: I'll do everything I can.",
-    "guide": "Guide mode: I'll point and explain, never act.",
+    "dry-run": "Dry run.",
+    "review": "Review mode.",
+    "auto": "Auto mode.",
+    "guide": "Guide mode.",
 }
 
 
@@ -157,6 +159,9 @@ if _HAS_APPKIT:
             if self is None:
                 return None
             self.app = None
+            self._drag_start = None
+            self._drag_origin = None
+            self._drag_moved = False
             return self
 
         def isFlipped(self) -> bool:
@@ -211,7 +216,7 @@ if _HAS_APPKIT:
             pulse = app.pulse_phase % 2 == 0
 
             # pill body
-            self._pill_rect(2, 2, W - 4, PILL_H - 4, 31, BG_PILL, LINE, 1.0)
+            self._pill_rect(2, 2, W - 4, PILL_H - 4, 21, BG_PILL, LINE, 1.0)
 
             # mic / stop button
             if state in ("idle", "done", "error"):
@@ -224,8 +229,8 @@ if _HAS_APPKIT:
             else:  # working
                 fill = "#173048" if pulse else "#122638"
                 outline, glyph, gfill = BLUE, "■", BLUE
-            self._oval(17, 14, 38, 38, fill, outline, 1.4)
-            self._text(glyph, 36, 22, 14, gfill, bold=True, center=True)
+            self._oval(11, 9, 28, 28, fill, outline, 1.3)
+            self._text(glyph, 25, 15, 10, gfill, bold=True, center=True)
 
             # title + subtitle
             titles = {
@@ -237,31 +242,31 @@ if _HAS_APPKIT:
                 "done": "Done",
                 "error": "Hmm…",
             }
-            self._text(titles.get(state, "OpenSkydive"), 66, 13, 13, TEXT, bold=True)
+            self._text(titles.get(state, "OpenSkydive"), 48, 5, 12, TEXT, bold=True)
             sub = app.subtitle
             if state == "listening":
-                sub = "Speak now — click ■ when done"
-            self._text(_fit(sub, 38), 66, 35, 11, MUTED)
+                sub = "Speak now — click ■"
+            self._text(_fit(sub, 27), 48, 20, 10, MUTED)
 
             # mode chip
             mcolor = MODE_COLORS.get(app.mode, MUTED)
-            self._pill_rect(286, 19, 56, 28, 14, "#0f141a", LINE, 1.0)
-            self._text(app.mode, 314, 27, 10, mcolor, bold=True, center=True)
+            self._pill_rect(202, 12, 50, 22, 11, "#0f141a", LINE, 1.0)
+            self._text(app.mode, 227, 17, 9, mcolor, bold=True, center=True)
 
             # expand chevron
-            self._text("▴" if app.expanded else "▾", 371, 23, 15, MUTED, center=True)
+            self._text("▴" if app.expanded else "▾", 277, 12, 13, MUTED, center=True)
 
             if not app.expanded:
                 return
 
             # -- expanded panel ---------------------------------------------
             top = PILL_H + 4
-            self._pill_rect(2, top, W - 4, PANEL_H - 8, 16, BG_PANEL, LINE, 1.0)
+            self._pill_rect(2, top, W - 4, PANEL_H - 8, 14, BG_PANEL, LINE, 1.0)
 
             lines = [ln for ln in app.log if ln.strip()][-7:]
-            y = top + 14
+            y = top + 11
             if not lines:
-                self._text("No events yet.", 18, y, 10, MUTED, mono=True)
+                self._text("No events yet.", 16, y, 9.5, MUTED, mono=True)
             for line in lines:
                 color = MUTED
                 if line.startswith("You:"):
@@ -271,25 +276,50 @@ if _HAS_APPKIT:
                     color = AMBER
                 elif line.startswith("Goal:") or line.startswith("goal:"):
                     color = ACCENT
-                self._text(_fit(line, 60), 18, y, 10, color, mono=True)
-                y += 16
+                self._text(_fit(line, 42), 16, y, 9.5, color, mono=True)
+                y += 15
 
             # provider / connection row
             status, need_connect, connected = app.provider_status()
-            self._text(_fit(status, 44), 18, CONNECT_Y, 10,
+            self._text(_fit(status, 29), 16, CONNECT_Y, 9.5,
                        ACCENT if connected else AMBER, bold=False)
-            self._text("Connect", W - 48, CONNECT_Y, 10, ACCENT, bold=True, center=True)
+            self._text("Connect", W - 38, CONNECT_Y, 9.5, ACCENT, bold=True, center=True)
 
-            self._text("⏎ send  ·  Esc hide  ·  mode chip cycles", 18, FULL_H - 26,
-                       10, MUTED)
-            self._text("Send", W - 43, ENTRY_Y + 8, 11, ACCENT, bold=True, center=True)
-            self._text("Quit", W - 30, FULL_H - 26, 10, RED, bold=True, center=True)
+            self._text("⏎ send · Esc hide · tap mode", 16, FULL_H - 20, 9, MUTED)
+            self._text("Send", W - 38, ENTRY_Y + 6, 10, ACCENT, bold=True, center=True)
+            self._text("Quit", W - 26, FULL_H - 20, 9, RED, bold=True, center=True)
 
-        # -- clicks -----------------------------------------------------------
+        # -- clicks + dragging --------------------------------------------------
         def mouseDown_(self, event):
             app = self.app
             if app is None:
                 return
+            self._drag_start = NSEvent.mouseLocation()
+            self._drag_origin = (app.win_x, app.win_y_top)
+            self._drag_moved = False
+
+        def mouseDragged_(self, event):
+            app = self.app
+            if app is None or self._drag_start is None:
+                return
+            cur = NSEvent.mouseLocation()
+            dx = float(cur.x) - float(self._drag_start.x)
+            dy = float(cur.y) - float(self._drag_start.y)
+            if not self._drag_moved and (abs(dx) + abs(dy)) < 3.0:
+                return
+            self._drag_moved = True
+            ox, oy = self._drag_origin
+            app.drag_to(ox + dx, oy - dy)
+
+        def mouseUp_(self, event):
+            app = self.app
+            if app is None:
+                return
+            moved = self._drag_moved
+            self._drag_start = None
+            self._drag_moved = False
+            if moved:
+                return  # it was a drag, not a click
             loc = event.locationInWindow()
             h = self.bounds().size.height
             x, y = float(loc.x), float(h - loc.y)
@@ -350,8 +380,9 @@ class PillApp(NSObject):
 
         screen = NSScreen.mainScreen().frame()
         screen_w, screen_h = float(screen.size.width), float(screen.size.height)
-        self.x = max(0.0, screen_w - W - MARGIN)
-        self.y = TOP  # points from the top of the screen
+        self._screen_w = screen_w
+        self.win_x = max(0.0, screen_w - W - MARGIN)
+        self.win_y_top = TOP  # top-left corner, points from the top of the screen
         self._screen_h = screen_h
 
         self._window = PillWindow.alloc().initWithContentRect_styleMask_backing_defer_(
@@ -379,14 +410,14 @@ class PillApp(NSObject):
         win.setContentView_(self._view)
 
         # native text field for typed requests (shown when expanded)
-        self._entry = NSTextField.alloc().initWithFrame_(NSMakeRect(16, ENTRY_Y, W - 100, 28))
+        self._entry = NSTextField.alloc().initWithFrame_(NSMakeRect(14, ENTRY_Y, W - 88, 26))
         self._entry.setEditable_(True)
         self._entry.setSelectable_(True)
         self._entry.setBezeled_(False)
         self._entry.setDrawsBackground_(True)
         self._entry.setBackgroundColor_(_color(ENTRY_BG))
         self._entry.setTextColor_(_color(TEXT))
-        self._entry.setFont_(_font(12.5))
+        self._entry.setFont_(_font(11.5))
         self._entry.setFocusRingType_(1)  # none
         self._entry.setPlaceholderString_("Type a goal and press return")
         self._entry.setTarget_(self)
@@ -401,7 +432,19 @@ class PillApp(NSObject):
     # ------------------------------------------------------------------ helpers
     @objc.python_method
     def _frame_for(self, height: float):
-        return NSMakeRect(self.x, self._screen_h - self.y - height, W, height)
+        return NSMakeRect(self.win_x, self._screen_h - self.win_y_top - height, W, height)
+
+    @objc.python_method
+    def drag_to(self, x: float, y_top: float) -> None:
+        """Move the pill window (drag), keeping it on screen."""
+        h = FULL_H if self.expanded else PILL_H
+        x = max(0.0, min(self._screen_w - W, x))
+        y_top = max(0.0, min(self._screen_h - h, y_top))
+        self.win_x, self.win_y_top = x, y_top
+        try:
+            self._window.setFrameOrigin_(NSMakePoint(x, self._screen_h - y_top - h))
+        except Exception:
+            pass
 
     @objc.python_method
     def _apply_geometry(self) -> None:
@@ -411,7 +454,7 @@ class PillApp(NSObject):
             self._view.setFrame_(NSMakeRect(0, 0, W, h))
             if self._entry is not None:
                 if self.expanded:
-                    self._entry.setFrame_(NSMakeRect(16, ENTRY_Y, W - 100, 28))
+                    self._entry.setFrame_(NSMakeRect(14, ENTRY_Y, W - 88, 26))
                     self._entry.setHidden_(False)
                 else:
                     self._entry.setHidden_(True)
@@ -625,29 +668,29 @@ class PillApp(NSObject):
     @objc.python_method
     def handle_click(self, x: float, y: float) -> None:
         # mic / stop button
-        if 8 <= x <= 64 and 6 <= y <= 60:
+        if 4 <= x <= 46 and 2 <= y <= 44:
             self._on_mic()
             return
         # mode chip
-        if 282 <= x <= 346 and 14 <= y <= 52:
+        if 198 <= x <= 256 and 8 <= y <= 38:
             self._on_mode()
             return
         # expand chevron
-        if 348 <= x <= 396 and 6 <= y <= 60:
+        if 258 <= x <= W - 2 and 2 <= y <= 44:
             self._set_expanded(not self.expanded)
             return
         if not self.expanded:
             return
         # connect button (provider row)
-        if x >= W - 96 and CONNECT_Y - 8 <= y <= CONNECT_Y + 22:
+        if x >= W - 84 and CONNECT_Y - 6 <= y <= CONNECT_Y + 20:
             self._open_connect_dialog()
             return
         # send button
-        if 326 <= x <= W - 6 and ENTRY_Y - 6 <= y <= ENTRY_Y + 34:
+        if x >= W - 78 and ENTRY_Y - 6 <= y <= ENTRY_Y + 32:
             self._submit_typed()
             return
         # quit
-        if x >= W - 64 and y >= FULL_H - 36:
+        if x >= W - 56 and y >= FULL_H - 34:
             self.quit_(None)
             return
         # click on log area gives keyboard focus to the entry
@@ -793,7 +836,7 @@ class PillApp(NSObject):
         if self.state == "working":
             return
         self.state = "working"
-        self.subtitle = _fit(goal, 38)
+        self.subtitle = "Working…"
         self._redraw()
         mode = self.mode
         threading.Thread(target=self._run_job, args=(goal, mode), daemon=True,
@@ -851,13 +894,19 @@ class PillApp(NSObject):
         kind = msg[0]
         if kind == "event":
             raw = msg[1]
+            sraw = raw.strip()
             phrase = humanize(raw)
-            print(f"[pill] {phrase or raw.strip()}", flush=True)
+            print(f"[pill] {phrase or sraw}", flush=True)
             if visible_in_log(raw):
-                self._append_log(phrase or raw.strip())
+                self._append_log(phrase or sraw)
             if phrase:
-                self.subtitle = _fit(phrase, 38)
-                self.speaker.say(phrase)
+                if sraw.startswith("goal:"):
+                    # Quiet while working: no "Working on…" narration.
+                    self.subtitle = "Working…"
+                else:
+                    self.subtitle = _fit(phrase, 27)
+                if should_speak(raw):
+                    self.speaker.say(phrase)
             if ("Accessibility permission not granted" in raw
                     and not getattr(self, "_prompted_accessibility_live", False)):
                 # First blocked action this session: show macOS's own prompt so

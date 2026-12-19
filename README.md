@@ -169,16 +169,22 @@ openskydive pill --mute   # same, without spoken replies
 A small always-on-top pill appears in the top-right corner (a native AppKit
 overlay window that floats above other apps, including a full-screen editor):
 
+- **Small and draggable.** Collapsed, the pill is 300×46 pt; drag it anywhere
+  from its body (clicks still register on the button/chip/chevron). It stays
+  on screen and above full-screen apps.
 - **Click the round button (●) and talk.** It shows "Listening…" with a
   pulsing button, then displays your words as they are transcribed on-device
   (Apple Speech framework; nothing leaves the machine). Click ■ to finish
   early, or it stops after 8 s.
-- **It narrates and speaks every action** — "Clicking at 500, 400",
-  "Scrolling down", "Opening Safari" — using in-process speech synthesis. A
-  new phrase replaces the current one so it never lags behind.
+- **Quiet while it works.** It does not narrate every step or say "working
+  on…"; the pill shows progress silently and speaks only the final result
+  ("Opened Safari and searched for red pandas"), a safety skip, or a
+  permission problem — using in-process speech synthesis that interrupts
+  itself when a newer phrase arrives.
 - **Click ■ while it works to stop.** You always win.
-- **Click the chevron (▾)** to expand a panel with the event log, a native
-  text box for typed requests (Enter sends) and **Quit**; press Esc to hide.
+- **Click the chevron (▾)** to expand a panel with the event log, the
+  provider/Connect row, a native text box for typed requests (Enter sends)
+  and **Quit**; press Esc to hide.
 - **Click the mode chip** (`review` by default) to cycle
   `dry-run → review → auto → guide`.
 - Interruption, annotations, `say`, `SCREEN UNCHANGED` feedback and the
@@ -288,7 +294,7 @@ back to the model, never guessed.
 ## Testing
 
 ```bash
-pytest                       # 106 offline tests, no display/key/network needed
+pytest                       # 109 offline tests, no display/key/network needed
 openskydive demo             # scripted end-to-end run through the real engine
 ```
 

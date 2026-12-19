@@ -145,6 +145,23 @@ def visible_in_log(event: str) -> bool:
     return True
 
 
+def should_speak(event: str) -> bool:
+    """Whether an engine event should be spoken aloud by the pill.
+
+    Quiet while working: action chatter ("clicked at 120, 50", "Working on…")
+    updates the pill visually but is not spoken. Only the final outcome, a
+    safety block that skipped something, or a permission problem is voiced.
+    """
+    s = event.strip()
+    if s.startswith(("done:", "fail:")):
+        return True
+    if s.startswith("✗"):
+        return "dry-run" not in s  # dry-run: no speech until the final summary
+    if "Accessibility permission not granted" in s:
+        return True
+    return False
+
+
 def mode_cycle(current: str, allowed: tuple = ("dry-run", "review", "auto", "guide")) -> str:
     if current not in allowed:
         return allowed[0]

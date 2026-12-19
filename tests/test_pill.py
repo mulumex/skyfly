@@ -1,7 +1,7 @@
 import threading
 import time
 
-from openskydive.narration import humanize, mode_cycle, visible_in_log
+from openskydive.narration import humanize, mode_cycle, should_speak, visible_in_log
 from openskydive.speech_io import Speaker
 
 
@@ -53,6 +53,22 @@ def test_visible_in_log():
     assert visible_in_log("  ▶ click 1 2 -> ok") is True
     assert visible_in_log("[round 2] frame #3") is False
     assert visible_in_log("  ! rejected") is False
+
+
+def test_should_speak_only_final_outcome_or_blocked_permission():
+    # quiet while working
+    assert should_speak("goal: open safari (mode=review)") is False
+    assert should_speak("  ▶ click 500 400 (left) -> clicked (500, 400) left x1") is False
+    assert should_speak("  ▶ open_app Safari -> opened Safari") is False
+    assert should_speak("  ✎ say 'hello'") is False
+    assert should_speak("  ⏸ interrupted by user — re-observing") is False
+    assert should_speak("  ✗ blocked click 1 2 (left): dry-run: planned, not executed") is False
+    # final outcome is spoken
+    assert should_speak("done: Opened Safari and searched for cats") is True
+    assert should_speak("fail: no such application") is True
+    # safety skip in a live mode and permission failures are spoken
+    assert should_speak('  ✗ blocked type "send it": needs approval (x); no approver configured') is True
+    assert should_speak("  ▶ click 1 2 (left) -> Accessibility permission not granted — x") is True
 
 
 def test_mode_cycle():
