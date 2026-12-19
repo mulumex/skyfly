@@ -279,15 +279,19 @@ class Executor:
         return self._stop_requested.is_set()
 
     def user_moved_mouse(self, threshold: float = 3.0) -> bool:
-        """True if the pointer moved beyond what we last commanded."""
+        """True if the pointer moved beyond what we last commanded.
+
+        Always re-baselines to the current pointer position: one real mouse
+        movement should interrupt once, not reject every later command for
+        the rest of the task (which looked like endless "you interrupted me").
+        """
         try:
             x, y = self.backend.mouse_location()
         except Exception:
             return False
         lx, ly = self._last_known_mouse
         moved = abs(x - lx) > threshold or abs(y - ly) > threshold
-        if not moved:
-            self._last_known_mouse = (x, y)
+        self._last_known_mouse = (x, y)
         return moved
 
     def note_mouse(self, x: float, y: float) -> None:
