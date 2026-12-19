@@ -169,24 +169,29 @@ openskydive pill --mute   # same, without spoken replies
 A small always-on-top pill appears in the top-right corner (a native AppKit
 overlay window that floats above other apps, including a full-screen editor):
 
-- **Small and draggable.** Collapsed, the pill is 300×46 pt; drag it anywhere
-  from its body (clicks still register on the button/chip/chevron). It stays
-  on screen and above full-screen apps.
-- **Click the round button (●) and talk.** It shows "Listening…" with a
-  pulsing button, then displays your words as they are transcribed on-device
-  (Apple Speech framework; nothing leaves the machine). Click ■ to finish
-  early, or it stops after 8 s.
+- **Small and draggable.** Collapsed, the pill is 280×44 pt in pure black and
+  bright white: a white waveform button, one line of text ("Talk or type…"),
+  a white chevron, and nothing else.
+  Drag it anywhere from its body (clicks still register on the button,
+  chevron, and panel controls). It stays on screen and above full-screen apps.
+- **Click the round waveform button and talk.** The button pulses amber with
+  animated bars while "Listening…", your words appear as they are transcribed
+  on-device (Apple Speech framework; nothing leaves the machine), then a blue
+  working state with a stop square while it acts. Click it again to stop; it
+  auto-stops listening after 8 s.
+- **No mode chip.** The pill just does the task: it defaults to `auto`
+  (others remain available via `--mode` or config `mode`: dry-run, review,
+  guide).
 - **Quiet while it works.** It does not narrate every step or say "working
   on…"; the pill shows progress silently and speaks only the final result
   ("Opened Safari and searched for red pandas"), a safety skip, or a
   permission problem — using in-process speech synthesis that interrupts
   itself when a newer phrase arrives.
 - **Click ■ while it works to stop.** You always win.
-- **Click the chevron (▾)** to expand a panel with the event log, the
-  provider/Connect row, a native text box for typed requests (Enter sends)
-  and **Quit**; press Esc to hide.
-- **Click the mode chip** (`review` by default) to cycle
-  `dry-run → review → auto → guide`.
+- **Click the chevron** to expand a panel with the event log, the provider
+  row (status dot, `DeepSeek V4.1 Fast · medium`, and a **Connect** pill
+  button), a rounded input capsule with a circular send arrow for typed
+  requests (Enter sends) and **Quit**; press Esc to hide.
 - Interruption, annotations, `say`, `SCREEN UNCHANGED` feedback and the
   safety gate are the same engine as the CLI.
 

@@ -20,6 +20,7 @@ and needs no UI framework.
 
 from __future__ import annotations
 
+import os
 import queue
 import threading
 import time
@@ -90,23 +91,24 @@ except Exception:  # pragma: no cover - only on non-macOS
 
 
 # -- palette ----------------------------------------------------------------
-BG_PILL = "#13181e"
-BG_PANEL = "#0f1419"
-LINE = "#2a333d"
-TEXT = "#e8edf2"
-MUTED = "#8d99a7"
-ACCENT = "#7de2c3"
-AMBER = "#f2c14e"
-BLUE = "#6ab7ff"
-RED = "#f27c7c"
-VIOLET = "#b9a7ff"
-ENTRY_BG = "#0c1116"
+# Pure black + bright white monochrome
+BG_PILL = "#000000"
+BG_PANEL = "#000000"
+LINE = "#3a3a3a"
+TEXT = "#ffffff"
+MUTED = "#a6a6a6"
+ACCENT = "#ffffff"
+AMBER = "#ffffff"
+BLUE = "#ffffff"
+RED = "#ffffff"
+VIOLET = "#ffffff"
+ENTRY_BG = "#000000"
 
-W = 300.0
-PILL_H = 46.0
-PANEL_H = 238.0
-ENTRY_Y = 196.0
-CONNECT_Y = 172.0
+W = 280.0
+PILL_H = 44.0
+PANEL_H = 240.0
+ENTRY_Y = 212.0
+CONNECT_Y = 186.0
 MARGIN = 18.0
 TOP = 40.0
 FULL_H = PILL_H + PANEL_H
@@ -198,14 +200,53 @@ if _HAS_APPKIT:
                 path.stroke()
 
         @objc.python_method
-        def _oval(self, x, y, w, h, fill, stroke=None, width=1.0):
-            path = NSBezierPath.bezierPathWithOvalInRect_(NSMakeRect(x, y, w, h))
-            _color(fill).setFill()
-            path.fill()
+        def _circle(self, cx, cy, r, fill=None, stroke=None, width=1.0, alpha=1.0):
+            path = NSBezierPath.bezierPathWithOvalInRect_(NSMakeRect(cx - r, cy - r, 2 * r, 2 * r))
+            if fill:
+                _color(fill).setFill()
+                path.fill()
             if stroke:
-                _color(stroke).setStroke()
+                _color(stroke, alpha).setStroke()
                 path.setLineWidth_(width)
                 path.stroke()
+
+        @objc.python_method
+        def _stroke(self, points, color, width=1.7, alpha=1.0):
+            path = NSBezierPath.bezierPath()
+            path.moveToPoint_(points[0])
+            for pt in points[1:]:
+                path.lineToPoint_(pt)
+            path.setLineWidth_(width)
+            path.setLineCapStyle_(1)   # round caps
+            path.setLineJoinStyle_(1)  # round joins
+            _color(color, alpha).setStroke()
+            path.stroke()
+
+        @objc.python_method
+        def _bars(self, cx, cy, color, phase=0, animate=False):
+            """Voice waveform: three rounded bars; animate while listening."""
+            offsets = (-5.2, 0.0, 5.2)
+            if animate:
+                heights = (
+                    6.0 + ((phase) % 4) * 2.0,
+                    8.0 + ((phase + 2) % 3) * 2.0,
+                    6.0 + ((phase + 1) % 4) * 2.0,
+                )
+            else:
+                heights = (6.0, 10.0, 6.0)
+            for dx, h in zip(offsets, heights):
+                self._pill_rect(cx + dx - 1.15, cy - h / 2.0, 2.3, h, 1.15, color)
+
+        @objc.python_method
+        def _chevron(self, cx, cy, color, up=False):
+            d = -1.0 if up else 1.0
+            self._stroke([(cx - 4.0, cy - 1.6 * d), (cx, cy + 2.2 * d), (cx + 4.0, cy - 1.6 * d)],
+                         color, 1.7)
+
+        @objc.python_method
+        def _arrow_up(self, cx, cy, color):
+            self._stroke([(cx, cy + 4.0), (cx, cy - 4.0)], color, 1.8)
+            self._stroke([(cx - 3.4, cy - 0.7), (cx, cy - 4.2), (cx + 3.4, cy - 0.7)], color, 1.8)
 
         # -- drawRect ---------------------------------------------------------
         def drawRect_(self, rect):
@@ -213,60 +254,62 @@ if _HAS_APPKIT:
             if app is None:
                 return
             state = app.state
-            pulse = app.pulse_phase % 2 == 0
+            ph = app.pulse_phase
+            DARK = "#000000"
 
-            # pill body
-            self._pill_rect(2, 2, W - 4, PILL_H - 4, 21, BG_PILL, LINE, 1.0)
+            # pill body: deep charcoal with a soft hairline
+            self._pill_rect(2, 2, W - 4, PILL_H - 4, (PILL_H - 4) / 2.0, BG_PILL, LINE, 1.0)
 
-            # mic / stop button
-            if state in ("idle", "done", "error"):
-                fill, outline, glyph, gfill = "#1a232d", "#34434f", "●", ACCENT
+            # left button + state glyph
+            cx, cy = 22.0, PILL_H / 2.0
+            if state in ("idle", "done"):
+                self._circle(cx, cy, 14.0, fill=ACCENT)
+                self._bars(cx, cy, DARK, ph, animate=False)
+            elif state == "error":
+                self._circle(cx, cy, 14.0, fill=AMBER)
+                self._bars(cx, cy, DARK, ph, animate=False)
             elif state in ("starting", "listening"):
-                fill = "#3a2f16" if pulse else "#2c2412"
-                outline, glyph, gfill = AMBER, "■", AMBER
+                self._circle(cx, cy, 18.5, stroke=AMBER, width=1.6, alpha=0.45 if ph % 2 == 0 else 0.18)
+                self._circle(cx, cy, 14.0, fill=AMBER)
+                self._bars(cx, cy, DARK, ph, animate=True)
             elif state == "transcribing":
-                fill, outline, glyph, gfill = "#1d2a38", BLUE, "…", BLUE
+                self._circle(cx, cy, 18.5, stroke=BLUE, width=1.6, alpha=0.45 if ph % 2 == 0 else 0.18)
+                self._circle(cx, cy, 14.0, fill="#000000", stroke="#ffffff", width=1.3)
+                self._bars(cx, cy, "#ffffff", ph, animate=True)
             else:  # working
-                fill = "#173048" if pulse else "#122638"
-                outline, glyph, gfill = BLUE, "■", BLUE
-            self._oval(11, 9, 28, 28, fill, outline, 1.3)
-            self._text(glyph, 25, 15, 10, gfill, bold=True, center=True)
+                self._circle(cx, cy, 18.5, stroke=BLUE, width=1.5, alpha=0.42 if ph % 2 == 0 else 0.14)
+                self._circle(cx, cy, 14.0, fill="#000000", stroke="#ffffff", width=1.3)
+                self._pill_rect(cx - 3.8, cy - 3.8, 7.6, 7.6, 2.2, "#ffffff")
 
-            # title + subtitle
-            titles = {
-                "idle": "OpenSkydive",
-                "starting": "Listening…",
-                "listening": "Listening…",
-                "transcribing": "Transcribing…",
-                "working": "Working…",
-                "done": "Done",
-                "error": "Hmm…",
-            }
-            self._text(titles.get(state, "OpenSkydive"), 48, 5, 12, TEXT, bold=True)
-            sub = app.subtitle
-            if state == "listening":
-                sub = "Speak now — click ■"
-            self._text(_fit(sub, 27), 48, 20, 10, MUTED)
-
-            # mode chip
-            mcolor = MODE_COLORS.get(app.mode, MUTED)
-            self._pill_rect(202, 12, 50, 22, 11, "#0f141a", LINE, 1.0)
-            self._text(app.mode, 227, 17, 9, mcolor, bold=True, center=True)
-
-            # expand chevron
-            self._text("▴" if app.expanded else "▾", 277, 12, 13, MUTED, center=True)
+            # single status line
+            if state == "idle":
+                text, color = "Talk or type…", MUTED
+            elif state == "starting":
+                text, color = "Starting mic…", TEXT
+            elif state == "listening":
+                text, color = "Listening…", TEXT
+            elif state == "transcribing":
+                text, color = (app.subtitle or "Transcribing…"), TEXT
+            elif state == "working":
+                text, color = (app.subtitle or "Working…"), "#d6d6d6"
+            elif state == "done":
+                text, color = (app.subtitle or "Done."), TEXT
+            else:
+                text, color = (app.subtitle or "Something went wrong."), AMBER
+            self._text(_fit(text, 29), 46, 13.5, 12.5, color)
+            self._chevron(W - 20.0, cy, MUTED, up=app.expanded)
 
             if not app.expanded:
                 return
 
             # -- expanded panel ---------------------------------------------
-            top = PILL_H + 4
-            self._pill_rect(2, top, W - 4, PANEL_H - 8, 14, BG_PANEL, LINE, 1.0)
+            top = PILL_H + 6
+            self._pill_rect(2, top, W - 4, PANEL_H - 8, 16, BG_PANEL, LINE, 1.0)
 
             lines = [ln for ln in app.log if ln.strip()][-7:]
-            y = top + 11
+            y = top + 15
             if not lines:
-                self._text("No events yet.", 16, y, 9.5, MUTED, mono=True)
+                self._text("No events yet.", 18, y, 11, MUTED)
             for line in lines:
                 color = MUTED
                 if line.startswith("You:"):
@@ -276,18 +319,24 @@ if _HAS_APPKIT:
                     color = AMBER
                 elif line.startswith("Goal:") or line.startswith("goal:"):
                     color = ACCENT
-                self._text(_fit(line, 42), 16, y, 9.5, color, mono=True)
-                y += 15
+                self._text(_fit(line, 41), 18, y, 11, color)
+                y += 16
 
-            # provider / connection row
+            # provider row with status dot and a compact Connect button
             status, need_connect, connected = app.provider_status()
-            self._text(_fit(status, 29), 16, CONNECT_Y, 9.5,
-                       ACCENT if connected else AMBER, bold=False)
-            self._text("Connect", W - 38, CONNECT_Y, 9.5, ACCENT, bold=True, center=True)
+            self._circle(20.0, CONNECT_Y + 7.5, 3.2, fill=ACCENT if connected else AMBER)
+            self._text(_fit(status, 27), 29, CONNECT_Y, 10.5, TEXT if connected else AMBER)
+            self._pill_rect(W - 78, CONNECT_Y - 3, 64, 22, 11, "#ffffff", None, 0.0)
+            self._text("Connect", W - 46, CONNECT_Y + 2.5, 10, "#000000", bold=True, center=True)
 
-            self._text("⏎ send · Esc hide · tap mode", 16, FULL_H - 20, 9, MUTED)
-            self._text("Send", W - 38, ENTRY_Y + 6, 10, ACCENT, bold=True, center=True)
-            self._text("Quit", W - 26, FULL_H - 20, 9, RED, bold=True, center=True)
+            # input capsule + circular send button
+            self._pill_rect(12, ENTRY_Y - 3, W - 12 - 44, 34, 17, "#000000", "#4a4a4a", 1.0)
+            self._circle(W - 24, ENTRY_Y + 14, 13.5, fill="#ffffff")
+            self._arrow_up(W - 24, ENTRY_Y + 14, "#000000")
+
+            # footer
+            self._text("Esc to hide  ·  drag to move", 18, FULL_H - 21, 9.5, "#8f8f8f")
+            self._text("Quit", W - 28, FULL_H - 21, 10, "#ffffff", bold=True, center=True)
 
         # -- clicks + dragging --------------------------------------------------
         def mouseDown_(self, event):
@@ -362,7 +411,7 @@ class PillApp(NSObject):
         self.state = "idle"
         self.subtitle = ""
         self.log: list = []
-        self.expanded = False
+        self.expanded = os.environ.get("OPENSKYDIVE_PILL_EXPANDED") == "1"
         self.pulse_phase = 0
         self._executor: Optional[Executor] = None
         self._recorder: Optional[MicRecorder] = None
@@ -386,7 +435,7 @@ class PillApp(NSObject):
         self._screen_h = screen_h
 
         self._window = PillWindow.alloc().initWithContentRect_styleMask_backing_defer_(
-            self._frame_for(PILL_H), NSWindowStyleMaskBorderless, NSBackingStoreBuffered, False)
+            self._frame_for(FULL_H if self.expanded else PILL_H), NSWindowStyleMaskBorderless, NSBackingStoreBuffered, False)
         win = self._window
         win.setLevel_(NSStatusWindowLevel)
         behavior = (
@@ -405,25 +454,24 @@ class PillApp(NSObject):
         win.setIgnoresMouseEvents_(False)
         win.setMovableByWindowBackground_(False)
 
-        self._view = PillView.alloc().initWithFrame_(NSMakeRect(0, 0, W, PILL_H))
+        self._view = PillView.alloc().initWithFrame_(NSMakeRect(0, 0, W, FULL_H if self.expanded else PILL_H))
         self._view.app = self
         win.setContentView_(self._view)
 
         # native text field for typed requests (shown when expanded)
-        self._entry = NSTextField.alloc().initWithFrame_(NSMakeRect(14, ENTRY_Y, W - 88, 26))
+        self._entry = NSTextField.alloc().initWithFrame_(NSMakeRect(24, ENTRY_Y, W - 76, 28))
         self._entry.setEditable_(True)
         self._entry.setSelectable_(True)
         self._entry.setBezeled_(False)
-        self._entry.setDrawsBackground_(True)
-        self._entry.setBackgroundColor_(_color(ENTRY_BG))
+        self._entry.setDrawsBackground_(False)
         self._entry.setTextColor_(_color(TEXT))
-        self._entry.setFont_(_font(11.5))
+        self._entry.setFont_(_font(12.5))
         self._entry.setFocusRingType_(1)  # none
-        self._entry.setPlaceholderString_("Type a goal and press return")
+        self._entry.setPlaceholderString_("Type a goal…")
         self._entry.setTarget_(self)
         self._entry.setAction_("submitTyped:")
         self._view.addSubview_(self._entry)
-        self._entry.setHidden_(True)
+        self._entry.setHidden_(not self.expanded)
 
         # -- capture feed ----------------------------------------------------
         self._start_capture()
@@ -454,7 +502,7 @@ class PillApp(NSObject):
             self._view.setFrame_(NSMakeRect(0, 0, W, h))
             if self._entry is not None:
                 if self.expanded:
-                    self._entry.setFrame_(NSMakeRect(14, ENTRY_Y, W - 88, 26))
+                    self._entry.setFrame_(NSMakeRect(24, ENTRY_Y, W - 76, 28))
                     self._entry.setHidden_(False)
                 else:
                     self._entry.setHidden_(True)
@@ -492,10 +540,9 @@ class PillApp(NSObject):
             model = str(info["model"])
             short = "DeepSeek V4.1 Fast" if "deepseek-v4.1-flash-fast" in model else model
             if info["connected"]:
-                src = str(info["source"]).split(" (")[0]
-                return f"{short} · {info['effort']} · via {src}", False, True
-            return "OpenCode Go · not connected — click Connect", True, False
-        return _fit(str(self.cfg.model), 36), False, True
+                return f"{short} · {info['effort']}", False, True
+            return "OpenCode Go · not connected", True, False
+        return _fit(str(self.cfg.model), 26), False, True
 
     @objc.python_method
     def _set_eyes_from_settings(self, s) -> None:
@@ -667,37 +714,32 @@ class PillApp(NSObject):
     # --------------------------------------------------------------- UI events
     @objc.python_method
     def handle_click(self, x: float, y: float) -> None:
-        # mic / stop button
-        if 4 <= x <= 46 and 2 <= y <= 44:
+        # mic / stop button (round target)
+        if (x - 22.0) ** 2 + (y - PILL_H / 2.0) ** 2 <= 20.0 ** 2:
             self._on_mic()
             return
-        # mode chip
-        if 198 <= x <= 256 and 8 <= y <= 38:
-            self._on_mode()
-            return
-        # expand chevron
-        if 258 <= x <= W - 2 and 2 <= y <= 44:
+        # expand chevron (right end of the pill)
+        if x >= W - 44 and 2 <= y <= PILL_H - 2:
             self._set_expanded(not self.expanded)
             return
         if not self.expanded:
             return
-        # connect button (provider row)
-        if x >= W - 84 and CONNECT_Y - 6 <= y <= CONNECT_Y + 20:
+        # connect button
+        if W - 80 <= x <= W - 12 and CONNECT_Y - 6 <= y <= CONNECT_Y + 22:
             self._open_connect_dialog()
             return
         # send button
-        if x >= W - 78 and ENTRY_Y - 6 <= y <= ENTRY_Y + 32:
+        if x >= W - 44 and ENTRY_Y - 6 <= y <= ENTRY_Y + 34:
             self._submit_typed()
             return
         # quit
-        if x >= W - 56 and y >= FULL_H - 34:
+        if x >= W - 60 and y >= FULL_H - 34:
             self.quit_(None)
             return
         # click on log area gives keyboard focus to the entry
-        if y >= PILL_H + 4:
+        if y >= PILL_H + 6:
             self._focus_entry()
 
-    @objc.python_method
     def _focus_entry(self) -> None:
         try:
             NSApplication.sharedApplication().activateIgnoringOtherApps_(True)

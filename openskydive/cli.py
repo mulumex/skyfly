@@ -749,7 +749,9 @@ def cmd_pill(args) -> int:
     from .pill import run_pill
 
     s = _settings(args)
-    mode = args.mode or s["mode"] or "review"
+    # The pill has no mode chip: it just does the task (auto) unless configured
+    # otherwise via --mode, config "mode", or OPENSKYDIVE_PROVIDER etc.
+    mode = args.mode or s["mode"] or "auto"
     cfg = _llm_config(s)
     if accessibility_permission() is False and mode in ("review", "auto"):
         print("note: Accessibility permission is DENIED — I'll show and speak what I would "
